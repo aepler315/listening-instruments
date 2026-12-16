@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Open Seat</title>
+<style>
+  html,body{margin:0;height:100%;background:#07070a;color:#d9d3c7;font-family:Georgia,"Times New Roman",serif;overflow:hidden}
+  canvas#stage{position:fixed;inset:0;width:100%;height:100%;display:block;cursor:default}
+  #overlay{position:fixed;left:0;right:0;top:34%;text-align:center;pointer-events:none;transition:opacity 2.4s ease}
+  #overlay h1{font-weight:normal;letter-spacing:.32em;font-size:42px;margin:0;color:#efe6d2;text-transform:uppercase}
+  #overlay p{font-style:italic;color:#9c958a;margin-top:14px;font-size:16px}
+  #bar{position:fixed;left:0;right:0;bottom:0;display:flex;align-items:center;gap:12px;padding:12px 18px;background:linear-gradient(transparent,rgba(0,0,0,.75));font-family:ui-monospace,Consolas,monospace;font-size:12px}
+  button,label.btn{background:rgba(255,255,255,.05);border:1px solid rgba(240,225,200,.22);color:#e8dfcd;padding:6px 12px;border-radius:3px;cursor:pointer;font:inherit}
+  button:hover,label.btn:hover{background:rgba(255,255,255,.12)}
+  #seek{flex:1;accent-color:#c9a86a}
+  #time{min-width:96px;text-align:right;color:#a69e90}
+  #paper{position:fixed;right:18px;top:18px;width:330px;max-height:calc(100% - 110px);overflow:hidden;background:#e9e1cf;color:#2a241b;border-radius:2px;box-shadow:0 12px 40px rgba(0,0,0,.6);font-family:"Courier New",ui-monospace,monospace;font-size:12px;line-height:1.5;display:flex;flex-direction:column}
+  #paper header{padding:10px 14px 6px;border-bottom:1px dashed #9a8f78;letter-spacing:.18em;font-size:11px;text-transform:uppercase}
+  #notes{padding:8px 14px 14px;overflow:hidden;display:flex;flex-direction:column-reverse;flex:1}
+  #notes div{padding:3px 0;border-bottom:1px dotted rgba(0,0,0,.12);animation:print .7s steps(8)}
+  #notes .t{color:#7a3b1d;font-weight:bold}
+  #notes .c{color:#8b7f68;float:right;letter-spacing:1px}
+  @keyframes print{from{clip-path:inset(0 100% 0 0)}to{clip-path:inset(0 0 0 0)}}
+  #hint{position:fixed;left:18px;top:18px;font-family:ui-monospace,Consolas,monospace;font-size:11px;color:#6f695f;line-height:1.7}
+  #drop{position:fixed;inset:0;border:2px dashed #c9a86a;display:none;align-items:center;justify-content:center;font-size:22px;color:#c9a86a;background:rgba(0,0,0,.6)}
+  #status{color:#c9a86a}
+  input[type=file]{display:none}
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="overlay"><h1>The Open Seat</h1><p>Drop a song or press Demo. Figures take their seats as voices enter. The empty chair is yours: click it.</p></div>
+<div id="paper"><header>Liner note &mdash; sworn testimony</header><div id="notes"></div></div>
+<div id="hint">SPACE play/pause &middot; &larr;/&rarr; seek 5s<br>1-5 replay from a figure's view &middot; 0 / S take the open seat<br>ESC leave seat / clear view &middot; D demo &middot; O open file</div>
+<div id="bar">
+  <button id="play">Play</button>
+  <button id="demo">Demo</button>
+  <label class="btn">Open<input id="file" type="file" accept="audio/*,.flac,.mp3,.wav,.ogg,.m4a"></label>
+  <span id="status">no recording</span>
+  <input id="seek" type="range" min="0" max="1000" value="0">
+  <span id="time">0:00 / 0:00</span>
+</div>
+<div id="drop">release to take the recording</div>
+<script>
+'use strict';
+// ---------------------------------------------------------------- setup
+const cv = document.getElementById('stage');
+const g = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR;
+  g.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize); resize();
+
+const $ = id => document.getElementById(id);
+const ui = { play: $('play'), demo: $('demo'), file: $('file'), seek: $('seek'), time: $('time'), status: $('status'), notes: $('notes'), overlay: $('overlay'), drop: $('drop') };
+setTimeout(() => { ui.overlay.style.opacity = '0'; }, 5200);
+
+let ctx = null, analyser = null, splitter = null, anL = null, anR = null;
+let master = null, inputBus = null;
+const bandChain = []; // {filters:[], gain, pan}
+const BAND_EDGES = [[20, 60], [60, 250], [250, 1000], [1000, 5000], [5000, 18000]];
+const NAMES = ['Sub', 'Low', 'Low-mid', 'High-mid', 'Air'];
+const ROLE = ['the sub', 'the bass', 'the mid-voice', 'the upper voice', 'the air'];
+
+function ensureCtx() {
+  if (ctx) return;
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  inputBus = ctx.createGain();
+  analyser = ctx.createAnalyser(); analyser.fftSize = 4096; analyser.smoothingTimeConstant = 0.0;
+  splitter = ctx.createChannelSplitter(2);
+  anL = ctx.createAnalyser(); anL.fftSize = 2048;
+  anR = ctx.createAnalyser(); anR.fftSize = 2048;
+  inputBus.connect(analyser);
+  inputBus.connect(splitter); splitter.connect(anL, 0); splitter.connect(anR, 1);
+  master = ctx.createGain(); master.gain.value = 0.9;
+  master.connect(ctx.destination);
+  // 5-band crossover -> per-band gain -> stereo panner -> master
+  BAND_EDGES.forEach(([lo, hi], i) => {
+    const filters = [];
+    if (i > 0) { const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = lo; hp.Q.value = 0.707; filters.push(hp); }
+    if (i < 4) { const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = hi; lp.Q.value = 0.707; filters.push(lp); }
+    const gain = ctx.createGain(); gain.gain.value = 1;
+    const pan = ctx.createStereoPanner(); pan.pan.value = 0;
+    let node = inputBus;
+    filters.forEach(f => { node.connect(f); node = f; });
+    node.connect(gain); gain.connect(pan); pan.connect(master);
+    bandChain.push({ filters, gain, pan });
+  });
+}
+
+// ---------------------------------------------------------------- transport
+let buffer = null, src = null, startedAt = 0, offset = 0, playing = false, trackName = '';
+function now() { return playing ? (ctx.currentTime - startedAt) : offset; }
+function play(from) {
+  if (!buffer) return;
+  ensureCtx(); if (ctx.state === 'suspended') ctx.resume();
+  stopSrc();
+  offset = Math.max(0, Math.min(buffer.duration - 0.05, from == null ? offset : from));
+  src = ctx.createBufferSource(); src.buffer = buffer; src.connect(inputBus);
+  src.onended = () => { if (src && playing && now() >= buffer.duration - 0.1) { playing = false; offset = 0; ui.play.textContent = 'Play'; note('The recording ended. The room emptied.', 3); } };
+  src.start(0, offset); startedAt = ctx.currentTime - offset; playing = true; ui.play.textContent = 'Pause';
+}
+function stopSrc() { if (src) { src.onended = null; try { src.stop(); } catch (e) {} src.disconnect(); src = null; } }
+function pause() { if (!playing) return; offset = now(); stopSrc(); playing = false; ui.play.textContent = 'Play'; }
+function toggle() { playing ? pause() : play(); }
+function seekTo(t) { const was = playing; resetRoomForSeek(t); if (was) play(t); else offset = t; }
+
+async function loadArrayBuffer(ab, name) {
+  ensureCtx();
+  ui.status.textContent = 'decoding...';
+  try {
+    buffer = await ctx.decodeAudioData(ab);
+  } catch (e) { ui.status.textContent = 'could not decode that file'; return; }
+  trackName = name; ui.status.textContent = name;
+  freshRoom(); play(0);
+}
+ui.file.addEventListener('change', e => { const f = e.target.files[0]; if (f) f.arrayBuffer().then(ab => loadArrayBuffer(ab, f.name)); });
+window.addEventListener('dragover', e => { e.preventDefault(); ui.drop.style.display = 'flex'; });
+window.addEventListener('dragleave', e => { if (e.target === ui.drop || e.clientX <= 0) ui.drop.style.display = 'none'; });
+window.addEventListener('drop', e => { e.preventDefault(); ui.drop.style.display = 'none'; const f = e.dataTransfer.files[0]; if (f) f.arrayBuffer().then(ab => loadArrayBuffer(ab, f.name)); });
+ui.play.onclick = () => { ensureCtx(); if (!buffer) buildDemo(); else toggle(); };
+ui.demo.onclick = () => buildDemo();
+ui.seek.addEventListener('input', () => { if (buffer) seekTo(ui.seek.value / 1000 * buffer.duration); });
+
+// ---------------------------------------------------------------- demo synthesis (~62s, offline rendered so seek works)
+async function buildDemo() {
+  ensureCtx(); if (ctx.state === 'suspended') ctx.resume();
+  ui.status.textContent = 'composing demo...';
+  const SR = 44100, DUR = 62;
+  const oc = new OfflineAudioContext(2, SR * DUR, SR);
+  const out = oc.createGain(); out.gain.value = 0.8;
+  // simple synthetic reverb: noise-burst impulse
+  const conv = oc.createConvolver();
+  const ir = oc.createBuffer(2, SR * 2.6, SR);
+  for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 3.2) * 0.5; }
+  conv.buffer = ir;
+  const wet = oc.createGain(); wet.gain.value = 0.35;
+  out.connect(oc.destination); conv.connect(wet); wet.connect(oc.destination);
+  const bpm = 96, beat = 60 / bpm, bar = beat * 4;
+  const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
+  function tone(type, freq, t, d, vol, pan, send, attack, cutoff) {
+    const o = oc.createOscillator(); o.type = type; o.frequency.value = freq;
+    const e = oc.createGain(); const p = oc.createStereoPanner(); p.pan.value = pan || 0;
+    const a = attack || 0.01;
+    e.gain.setValueAtTime(0, t); e.gain.linearRampToValueAtTime(vol, t + a);
+    e.gain.setTargetAtTime(0, t + Math.max(a, d - 0.05), d * 0.25 + 0.03);
+    let n = o;
+    if (cutoff) { const f = oc.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = cutoff; o.connect(f); n = f; }
+    n.connect(e); e.connect(p); p.connect(out);
+    if (send) { const s = oc.createGain(); s.gain.value = send; p.connect(s); s.connect(conv); }
+    o.start(t); o.stop(t + d + 1.5);
+  }
+  const noiseBuf = oc.createBuffer(1, SR, SR); { const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; }
+  function noise(t, d, vol, hp, pan) {
+    const s = oc.createBufferSource(); s.buffer = noiseBuf;
+    const f = oc.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = hp;
+    const e = oc.createGain(); e.gain.setValueAtTime(vol, t); e.gain.exponentialRampToValueAtTime(0.0008, t + d);
+    const p = oc.createStereoPanner(); p.pan.value = pan || 0;
+    s.connect(f); f.connect(e); e.connect(p); p.connect(out); s.start(t); s.stop(t + d + 0.05);
+  }
+  function kick(t) {
+    const o = oc.createOscillator(); const e = oc.createGain();
+    o.frequency.setValueAtTime(130, t); o.frequency.exponentialRampToValueAtTime(42, t + 0.18);
+    e.gain.setValueAtTime(0.9, t); e.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+    o.connect(e); e.connect(out); o.start(t); o.stop(t + 0.5);
+  }
+  // progression in A minor; bar 11-12 dissonant cluster resolving
+  const prog = [[57, 60, 64], [53, 57, 60], [48, 52, 55], [55, 59, 62]];
+  const roots = [45, 41, 36, 43];
+  const motif = [0, 3, 7, 5, 3, 0, -2, 0]; // scale-ish offsets from A4
+  const bars = Math.floor(58 / bar);
+  for (let b = 0; b < bars; b++) {
+    const t0 = 0.5 + b * bar;
+    if (t0 > 56) break;
+    const silent = t0 >= 36 && t0 < 39.5; // the silence
+    if (silent) continue;
+    const ci = b % 4;
+    const dissonant = (b === 10);
+    // sub & bass from bar 0 (bass alone for 2 bars)
+    if (!(t0 >= 47 && t0 < 52)) {
+      tone('sine', mtof(roots[ci] - 12), t0, bar * 0.95, 0.45, 0, 0, 0.02);
+      for (let k = 0; k < 4; k++) tone('sawtooth', mtof(roots[ci]), t0 + k * beat, beat * 0.8, 0.12, -0.1, 0.05, 0.01, 500);
+    }
+    // chords from bar 2
+    if (b >= 2) {
+      const ch = dissonant ? [57, 58, 63, 64] : prog[ci];
+      ch.forEach((m, j) => tone('triangle', mtof(m), t0, bar * 0.98, dissonant ? 0.09 : 0.075, -0.4 + j * 0.25, 0.4, 0.3));
+      if (b === 11) prog[0].forEach((m, j) => tone('sine', mtof(m + 12), t0, bar, 0.05, 0.3 - j * 0.2, 0.6, 0.4));
+    }
+    // percussion from bar 4; hats; departs during bars 13-14
+    if (b >= 4 && !(b >= 13 && b <= 14)) {
+      for (let k = 0; k < 4; k++) { if (k % 2 === 0) kick(t0 + k * beat); else noise(t0 + k * beat, 0.18, 0.35, 1500, 0); }
+      for (let k = 0; k < 8; k++) noise(t0 + k * beat / 2, 0.05, k % 2 ? 0.12 : 0.2, 8000, 0.35);
+    }
+    // melody from bar 6, repeated and varied
+    if (b >= 6) {
+      const vary = Math.floor((b - 6) / 2) % 3;
+      for (let k = 0; k < 8; k++) {
+        let m = 69 + motif[k] + (vary === 1 ? (k > 4 ? 2 : 0) : 0) + (vary === 2 ? 12 : 0);
+        if (vary === 2 && k % 3 === 2) continue;
+        tone('square', mtof(m), t0 + k * beat / 2, beat * 0.45, 0.045, 0.3, 0.5, 0.005, 3200);
+      }
+    }
+  }
+  // final ringing chord into reverb (the ghost)
+  [57, 60, 64, 69].forEach((m, j) => tone('triangle', mtof(m), 56.2, 1.2, 0.08, -0.3 + j * 0.2, 1.0, 0.01));
+  const rendered = await oc.startRendering();
+  buffer = rendered; trackName = 'demo: "Ring of Seats"'; ui.status.textContent = trackName;
+  freshRoom(); play(0);
+}
+
+// ---------------------------------------------------------------- analysis
+let freqF = null, freqPrev = null, timeD = null, binHz = 1;
+function allocAnalysis() {
+  freqF = new Float32Array(analyser.frequencyBinCount);
+  freqPrev = new Float32Array(analyser.frequencyBinCount);
+  timeD = new Float32Array(analyser.fftSize);
+  binHz = ctx.sampleRate / analyser.fftSize;
+}
+const feat = { rms: 0, bands4: [0, 0, 0, 0], bands5: [0, 0, 0, 0, 0], flux: 0, fluxAvg: 0, onset: false, centroid: 0, chroma: new Float32Array(12), pitch: 0, residual: 0, decayTail: 0, width: 0, stereoW: 0 };
+const NOTE = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+let lastOnsetT = -10, onsetPeak = 0;
+
+function analyse(t) {
+  analyser.getFloatFrequencyData(freqF);
+  analyser.getFloatTimeDomainData(timeD);
+  const N = freqF.length;
+  let sq = 0; for (let i = 0; i < timeD.length; i++) sq += timeD[i] * timeD[i];
+  feat.rms = Math.sqrt(sq / timeD.length);
+  // linear magnitudes
+  const mag = analyse.mag || (analyse.mag = new Float32Array(N));
+  let flux = 0, num = 0, den = 0;
+  const b5 = [0, 0, 0, 0, 0], occ = [0, 0, 0, 0, 0], cnt = [0, 0, 0, 0, 0], cen5n = [0, 0, 0, 0, 0];
+  const b4 = [0, 0, 0, 0];
+  const chroma = feat.chroma; chroma.fill(0);
+  let maxM = 0, maxI = 0;
+  for (let i = 1; i < N; i++) {
+    const db = freqF[i] < -160 ? -160 : freqF[i];
+    const m = Math.pow(10, db / 20);
+    const d = m - freqPrev[i]; if (d > 0) flux += d;
+    freqPrev[i] = m; mag[i] = m;
+    const f = i * binHz;
+    const e = m * m;
+    num += f * m; den += m;
+    for (let k = 0; k < 5; k++) {
+      if (f >= BAND_EDGES[k][0] && f < BAND_EDGES[k][1]) {
+        b5[k] += e; cnt[k]++; cen5n[k] += f * e; if (db > -70) occ[k]++;
+        break;
+      }
+    }
+    if (f < 60) b4[0] += e; else if (f < 250) b4[1] += e; else if (f < 4000) b4[2] += e; else b4[3] += e;
+    if (f > 55 && f < 4200) {
+      const midi = 69 + 12 * Math.log2(f / 440);
+      const pc = ((Math.round(midi) % 12) + 12) % 12;
+      chroma[pc] += e;
+      if (f > 60 && f < 1500 && m > maxM) { maxM = m; maxI = i; }
+    }
+  }
+  for (let k = 0; k < 5; k++) feat.bands5[k] = Math.sqrt(b5[k]);
+  for (let k = 0; k < 4; k++) feat.bands4[k] = Math.sqrt(b4[k]);
+  let cmax = 1e-12; for (let c = 0; c < 12; c++) cmax = Math.max(cmax, chroma[c]);
+  for (let c = 0; c < 12; c++) chroma[c] /= cmax;
+  feat.centroid = den > 0 ? num / den : 0;
+  // parabolic interpolation for dominant pitch
+  if (maxI > 1 && maxI < N - 1 && maxM > 0.001) {
+    const a = mag[maxI - 1], b = mag[maxI], c = mag[maxI + 1];
+    const p = 0.5 * (a - c) / (a - 2 * b + c || 1);
+    feat.pitch = (maxI + p) * binHz;
+  } else feat.pitch = 0;
+  feat.flux = flux;
+  feat.fluxAvg = feat.fluxAvg * 0.95 + flux * 0.05;
+  feat.onset = flux > feat.fluxAvg * 1.7 + 0.02 && t - lastOnsetT > 0.09;
+  if (feat.onset) { lastOnsetT = t; onsetPeak = feat.rms; }
+  // stereo width for "distance" hint
+  if (anL) {
+    const l = analyse.l || (analyse.l = new Float32Array(anL.fftSize)), r = analyse.r || (analyse.r = new Float32Array(anR.fftSize));
+    anL.getFloatTimeDomainData(l); anR.getFloatTimeDomainData(r);
+    let s = 0, dd = 0; for (let i = 0; i < l.length; i++) { s += (l[i] + r[i]) ** 2; dd += (l[i] - r[i]) ** 2; }
+    feat.stereoW = feat.stereoW * 0.9 + 0.1 * (dd / (s + dd + 1e-9));
+  }
+  return { occ, cnt, cen5n, b5e: b5, mag };
+}
+
+// ---------------------------------------------------------------- the room
+const figs = [];
+const co = []; // co-presence seconds matrix
+let totalSec = 0, everyoneSince = -1, residualHold = 0, seatStir = 0, seated = false, pov = -1;
+let cam = { x: 0, y: 0, s: 1, tx: 0, ty: 0, ts: 1 };
+let roomEvents = { lastAllTogether: -99, lastSilence: -99, aloneStart: [-1, -1, -1, -1, -1], lastStir: -99, wasSilent: false, lastDiss: -99 };
+const HUES = [18, 34, 150, 200, 265];
+
+function freshRoom() {
+  ensureCtx(); allocAnalysis();
+  figs.length = 0; co.length = 0;
+  for (let i = 0; i < 5; i++) {
+    figs.push({ i, present: false, presence: 0, env: 0, peak: 1e-6, longAvg: 0, arriveT: -1, departT: -1, totalOn: 0,
+      width: 0.3, mass: 0.3, edge: 0.5, hue: HUES[i], dist: 0.5, attackStart: -1, attackPeak: 0, onCount: 0, aloneSince: -1, breath: Math.random() * 6 });
+    co.push(new Float32Array(5));
+  }
+  totalSec = 0; everyoneSince = -1; seatStir = 0; seated = false; pov = -1;
+  roomEvents = { lastAllTogether: -99, lastSilence: -99, aloneStart: [-1, -1, -1, -1, -1], lastStir: -99, wasSilent: false, lastDiss: -99 };
+  ui.notes.innerHTML = '';
+  applyMix(true);
+  note('Session opened. Five chairs and one more, left empty.', 3, 0);
+}
+function resetRoomForSeek(t) {
+  figs.forEach(f => { f.present = false; f.env = 0; f.aloneSince = -1; });
+  note('The tape was moved to ' + fmt(t) + '. Witnesses re-seated.', 2, t);
+}
+
+function fmt(t) { t = Math.max(0, t); const m = Math.floor(t / 60), s = Math.floor(t % 60); return m + ':' + (s < 10 ? '0' : '') + s; }
+function note(text, certainty, t) {
+  const tt = t == null ? (buffer ? now() : 0) : t;
+  const d = document.createElement('div');
+  const marks = '●'.repeat(certainty) + '○'.repeat(3 - certainty);
+  d.innerHTML = '<span class="t">' + fmt(tt) + '</span> <span class="c" title="certainty">' + marks + '</span> ' + text.replace(/</g, '&lt;');
+  // column-reverse: newest first child shows at bottom; keep last 60
+  ui.notes.prepend(d);
+  while (ui.notes.children.length > 60) ui.notes.removeChild(ui.notes.lastChild);
+}
+function cap(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
+
+let lastT = 0;
+function updateRoom(t, dt, A) {
+  const totalE = A.b5e.reduce((a, b) => a + b, 0) + 1e-12;
+  const presentNow = [];
+  for (let k = 0; k < 5; k++) {
+    const f = figs[k];
+    const e = feat.bands5[k];
+    f.env = f.env * 0.7 + e * 0.3;
+    f.peak = Math.max(f.peak * 0.9995, f.env);
+    f.longAvg = f.longAvg * 0.995 + f.env * 0.005;
+    const rel = f.env / (f.peak + 1e-9);
+    const absFloor = 0.0025 * (k === 4 ? 0.3 : 1);
+    // hysteresis gate
+    const on = 0.22, off = 0.09;
+    if (!f.present && rel > on && f.env > absFloor) {
+      f.present = true; f.arriveT = t; f.attackStart = t; f.attackPeak = f.env; f.onCount++;
+      const others = figs.filter(o => o !== f && o.present);
+      if (t > 0.5) {
+        const with_ = others.length ? ' beside ' + others.map(o => ROLE[o.i]).join(', ') : ' into an empty room';
+        note(cap(ROLE[k]) + (f.onCount > 1 ? ' returned' : ' arrived') + with_ + '.', 3, t);
+      }
+    } else if (f.present && (rel < off || f.env < absFloor * 0.5)) {
+      f.present = false; f.departT = t;
+      const stay = t - f.arriveT;
+      if (stay > 1.5) note(cap(ROLE[k]) + ' left after ' + stay.toFixed(1) + 's.', stay > 4 ? 3 : 2, t);
+    }
+    // attack time -> edge
+    if (f.present && f.attackStart >= 0) {
+      if (f.env > f.attackPeak) f.attackPeak = f.env;
+      else if (f.env < f.attackPeak * 0.92) { const at = t - f.attackStart; f.edge = f.edge * 0.6 + 0.4 * Math.max(0, 1 - at / 0.4); f.attackStart = -1; }
+    }
+    if (feat.onset && f.present && f.attackStart < 0 && e > f.longAvg * 1.3) { f.attackStart = t; f.attackPeak = f.env; }
+    // silhouette
+    const width = A.cnt[k] ? A.occ[k] / A.cnt[k] : 0;
+    f.width = f.width * 0.93 + 0.07 * width;
+    const lowShare = (A.b5e[0] + A.b5e[1]) / totalE;
+    const myShare = A.b5e[k] / totalE;
+    f.mass = f.mass * 0.95 + 0.05 * Math.min(1, myShare * 1.6 + (k < 2 ? lowShare * 0.4 : 0));
+    const c = A.b5e[k] > 0 ? A.cen5n[k] / A.b5e[k] : (BAND_EDGES[k][0] + BAND_EDGES[k][1]) / 2;
+    const cn = Math.log2(Math.max(20, c) / 20) / Math.log2(900);
+    f.hue = f.hue * 0.95 + 0.05 * (10 + cn * 260);
+    // direct-to-tail: envelope vs slow average (sustained tails read as distant)
+    const dtt = f.env / (f.longAvg + 1e-9);
+    f.dist = f.dist * 0.97 + 0.03 * Math.max(0, Math.min(1, 1.2 - dtt * 0.5 + feat.stereoW * 0.6));
+    f.presence += ((f.present ? 1 : 0) - f.presence) * Math.min(1, dt * 5);
+    if (f.present) { f.totalOn += dt; presentNow.push(k); }
+  }
+  // co-presence matrix
+  for (const a of presentNow) for (const b of presentNow) if (a !== b) co[a][b] += dt;
+  totalSec += dt;
+  // alone tracking
+  for (let k = 0; k < 5; k++) {
+    const f = figs[k];
+    const alone = f.present && presentNow.length === 1;
+    if (alone && f.aloneSince < 0) f.aloneSince = t;
+    if (!alone && f.aloneSince >= 0) {
+      const d = t - f.aloneSince;
+      if (d > 2.5) note(cap(ROLE[k]) + ' waited alone for ' + Math.round(d) + ' seconds.', d > 5 ? 3 : 2, t);
+      f.aloneSince = -1;
+    }
+  }
+  // everyone together
+  if (presentNow.length >= 4) {
+    if (everyoneSince < 0) everyoneSince = t;
+    if (t - everyoneSince > 2 && t - roomEvents.lastAllTogether > 20) {
+      roomEvents.lastAllTogether = t;
+      note(presentNow.length === 5 ? 'Everyone sounded together.' : 'Nearly everyone sounded together; ' + ROLE[[0, 1, 2, 3, 4].find(k => !presentNow.includes(k))] + ' kept to the wall.', presentNow.length === 5 ? 3 : 2, t);
+    }
+  } else everyoneSince = -1;
+  // silence
+  const silent = feat.rms < 0.004;
+  if (silent && !roomEvents.wasSilent && t - roomEvents.lastSilence > 4 && t > 1) { roomEvents.lastSilence = t; note('The room fell silent. No one spoke for the record.', 3, t); }
+  roomEvents.wasSilent = silent;
+  // dissonance: adjacent semitone pair both strong in chroma
+  const ch = feat.chroma; let diss = 0;
+  for (let c = 0; c < 12; c++) diss = Math.max(diss, Math.min(ch[c], ch[(c + 1) % 12]));
+  if (diss > 0.75 && feat.rms > 0.02 && t - roomEvents.lastDiss > 8) { roomEvents.lastDiss = t; note('A disagreement between ' + NOTE[ch.indexOf(Math.max(...ch))] + ' and its neighbour; testimony unclear.', 1, t); }
+
+  // residual: energy not projected onto present figures + post-onset decay tail
+  let explained = 0; for (const k of presentNow) explained += A.b5e[k];
+  const resid = Math.sqrt(Math.max(0, totalE - explained)) / (Math.sqrt(totalE) + 1e-9);
+  const sinceOn = t - lastOnsetT;
+  const expectedDecay = onsetPeak * Math.exp(-sinceOn / 0.25);
+  const tail = sinceOn > 0.3 ? Math.max(0, feat.rms - expectedDecay) / (feat.rms + 1e-9) * Math.min(1, sinceOn / 1.5) : 0;
+  feat.residual = feat.residual * 0.9 + 0.1 * (feat.rms > 0.003 ? resid * 0.7 + tail * 0.5 * (feat.fluxAvg < 0.4 ? 1 : 0.4) : 0);
+  seatStir += ((feat.residual > 0.32 ? 1 : 0) - seatStir) * Math.min(1, dt * 2);
+  if (seatStir > 0.7 && t - roomEvents.lastStir > 15 && !seated) { roomEvents.lastStir = t; note('Something no one can account for moved the open seat (reverb, a ghost in the mix).', 1, t); }
+}
+
+// ---------------------------------------------------------------- geometry
+function ringGeom() {
+  const cx = W * 0.42, cy = H * 0.5, R = Math.min(W * 0.32, H * 0.34);
+  const seats = [];
+  for (let k = 0; k < 6; k++) { const a = -Math.PI / 2 + (k / 6) * Math.PI * 2 + Math.PI / 6; seats.push({ x: cx + Math.cos(a) * R, y: cy + Math.sin(a) * R * 0.62, a }); }
+  // seat 5 (index 5) is the open seat, nearest viewer side
+  return { cx, cy, R, seats };
+}
+// figure k -> seat k, open seat at index 5
+function figSeat(G, k) { return G.seats[k]; }
+
+function applyMix(reset) {
+  if (!ctx || !bandChain.length) return;
+  const T = ctx.currentTime;
+  const G = ringGeom(), me = G.seats[5];
+  for (let k = 0; k < 5; k++) {
+    let gain = 1, pan = 0;
+    if (!reset && seated) {
+      const s = figSeat(G, k);
+      const dx = s.x - me.x, dy = (s.y - me.y) / 0.62;
+      const d = Math.hypot(dx, dy) / (G.R * 2);
+      gain = Math.max(0.12, Math.min(1.8, 1.7 / (0.35 + d * 2.2)));
+      // angle relative to facing direction (toward ring centre)
+      const face = Math.atan2(G.cy - me.y, G.cx - me.x);
+      let ang = Math.atan2(dy, dx) - face;
+      while (ang > Math.PI) ang -= 2 * Math.PI; while (ang < -Math.PI) ang += 2 * Math.PI;
+      pan = Math.max(-1, Math.min(1, Math.sin(ang) * 1.1));
+    }
+    if (!reset && pov >= 0) {
+      const mx = Math.max(1e-3, ...co[pov]);
+      gain *= k === pov ? 1.35 : 0.2 + 0.8 * (co[pov][k] / mx);
+    }
+    bandChain[k].gain.gain.setTargetAtTime(gain, T, 0.25);
+    bandChain[k].pan.pan.setTargetAtTime(pan, T, 0.25);
+  }
+}
+
+function takeSeat() {
+  if (!buffer) return;
+  seated = !seated;
+  if (seated) {
+    const present = figs.filter(f => f.present).length;
+    note('A listener joined.' + (present === 5 ? ' Everyone sounded together.' : present ? ' ' + present + ' were sounding.' : ' The room was quiet.'), 3);
+  } else note('The listener stood and left the ring.', 3);
+  applyMix();
+}
+function setPov(k) {
+  if (!buffer) return;
+  pov = (pov === k) ? -1 : k;
+  if (pov >= 0) {
+    note('Replaying from the chair of ' + ROLE[k] + '. Others fade to their acquaintance.', 2, 0);
+    seekTo(0); if (!playing) play(0);
+  } else note('The point of view was returned to the room.', 3);
+  applyMix();
+}
+
+// ---------------------------------------------------------------- drawing
+function drawFigure(x, y, f, alpha, scale) {
+  if (alpha < 0.01) return;
+  const p = f.presence;
+  const w = (14 + f.width * 46 + f.mass * 26) * scale;
+  const h = (54 + (1 - f.mass) * 50 + f.i * 6) * scale;
+  const lum = 38 + (f.i / 4) * 30;
+  const col = (a) => 'hsla(' + f.hue.toFixed(0) + ',' + (40 + p * 30).toFixed(0) + '%,' + lum + '%,' + a + ')';
+  const breath = Math.sin(performance.now() / 900 + f.breath) * 2 * scale * p;
+  const env = Math.min(1, f.env / (f.peak + 1e-9));
+  g.save(); g.globalAlpha = alpha * (0.18 + 0.82 * p);
+  // halo distance: distant = blurrier, larger halo
+  const halo = g.createRadialGradient(x, y - h * 0.5, 2, x, y - h * 0.5, w + h * (0.4 + f.dist * 0.6));
+  halo.addColorStop(0, col(0.25 * env + 0.05)); halo.addColorStop(1, col(0));
+  g.fillStyle = halo; g.beginPath(); g.arc(x, y - h * 0.5, w + h * (0.4 + f.dist * 0.6), 0, Math.PI * 2); g.fill();
+  // body: edge -> corner sharpness
+  const edge = f.edge;
+  g.fillStyle = col(0.85);
+  g.strokeStyle = 'hsla(' + f.hue.toFixed(0) + ',70%,80%,' + (0.2 + edge * 0.6) + ')';
+  g.lineWidth = 0.6 + edge * 1.6;
+  g.beginPath();
+  const sh = w * (0.55 + f.mass * 0.4), top = y - h + breath;
+  g.moveTo(x - w, y);
+  if (edge > 0.5) { g.lineTo(x - sh, top + h * 0.35); g.lineTo(x - sh * 0.4, top + h * 0.22); }
+  else g.bezierCurveTo(x - w, y - h * 0.5, x - sh, top + h * 0.3, x - sh * 0.4, top + h * 0.22);
+  g.lineTo(x + sh * 0.4, top + h * 0.22);
+  if (edge > 0.5) { g.lineTo(x + sh, top + h * 0.35); g.lineTo(x + w, y); }
+  else g.bezierCurveTo(x + sh, top + h * 0.3, x + w, y - h * 0.5, x + w, y);
+  g.closePath(); g.fill(); g.stroke();
+  // head
+  const hr = (7 + (1 - f.mass) * 4) * scale;
+  g.beginPath(); g.arc(x, top + h * 0.1, hr * (1 + env * 0.15), 0, Math.PI * 2); g.fill(); g.stroke();
+  g.restore();
+}
+
+function drawSeat(x, y, scale, open, stir) {
+  g.save();
+  const jx = open ? (Math.random() - 0.5) * stir * 4 : 0;
+  g.translate(x + jx, y);
+  g.strokeStyle = open ? 'rgba(220,200,160,' + (0.35 + stir * 0.6) + ')' : 'rgba(180,170,150,.25)';
+  g.lineWidth = 1.4;
+  g.beginPath(); g.ellipse(0, 4 * scale, 26 * scale, 8 * scale, 0, 0, Math.PI * 2); g.stroke();
+  if (open) {
+    g.setLineDash([3, 4]);
+    g.beginPath(); g.moveTo(-20 * scale, 4 * scale); g.lineTo(-20 * scale, -38 * scale); g.quadraticCurveTo(0, -46 * scale, 20 * scale, -38 * scale); g.lineTo(20 * scale, 4 * scale); g.stroke();
+    g.setLineDash([]);
+    if (stir > 0.05) {
+      const gr = g.createRadialGradient(0, -20 * scale, 1, 0, -20 * scale, 60 * scale);
+      gr.addColorStop(0, 'rgba(200,215,255,' + stir * 0.35 + ')'); gr.addColorStop(1, 'rgba(200,215,255,0)');
+      g.fillStyle = gr; g.beginPath(); g.arc(0, -20 * scale, 60 * scale, 0, Math.PI * 2); g.fill();
+    }
+  }
+  g.restore();
+}
+
+function draw(t) {
+  g.fillStyle = '#07070a'; g.fillRect(0, 0, W, H);
+  const G = ringGeom();
+  // camera: seated -> drop into the ring at the open seat
+  const me = G.seats[5];
+  if (seated) { cam.ts = 1.9; cam.tx = me.x; cam.ty = me.y - 40; }
+  else { cam.ts = 1; cam.tx = G.cx; cam.ty = G.cy; }
+  cam.s += (cam.ts - cam.s) * 0.05; cam.x += (cam.tx - cam.x) * 0.05; cam.y += (cam.ty - cam.y) * 0.05;
+  g.save();
+  g.translate(W * 0.42, H * (seated ? 0.78 : 0.5)); g.scale(cam.s, cam.s); g.translate(-cam.x, -cam.y);
+  // floor
+  const floor = g.createRadialGradient(G.cx, G.cy, 10, G.cx, G.cy, G.R * 1.5);
+  floor.addColorStop(0, 'rgba(201,168,106,' + (0.05 + feat.rms * 0.6) + ')'); floor.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = floor; g.beginPath(); g.ellipse(G.cx, G.cy, G.R * 1.5, G.R * 0.95, 0, 0, Math.PI * 2); g.fill();
+  g.strokeStyle = 'rgba(201,168,106,.12)'; g.beginPath(); g.ellipse(G.cx, G.cy, G.R, G.R * 0.62, 0, 0, Math.PI * 2); g.stroke();
+  // chroma ring under the floor
+  for (let c = 0; c < 12; c++) {
+    const a = c / 12 * Math.PI * 2 - Math.PI / 2;
+    const v = feat.chroma[c] || 0;
+    g.fillStyle = 'hsla(' + (c * 30) + ',50%,60%,' + (v * 0.35) + ')';
+    g.beginPath(); g.arc(G.cx + Math.cos(a) * G.R * 0.35, G.cy + Math.sin(a) * G.R * 0.22, 3 + v * 6, 0, Math.PI * 2); g.fill();
+  }
+  // acquaintance lines
+  if (figs.length) {
+    const mx = Math.max(1, ...co.map(r => Math.max(...r)));
+    for (let a = 0; a < 5; a++) for (let b = a + 1; b < 5; b++) {
+      const w = (co[a][b] + co[b][a]) / 2 / mx;
+      if (w < 0.02) continue;
+      const sa = figSeat(G, a), sb = figSeat(G, b);
+      const live = figs[a].presence * figs[b].presence;
+      let al = 0.08 + w * 0.35 + live * 0.3;
+      if (pov >= 0 && a !== pov && b !== pov) al *= 0.25;
+      g.strokeStyle = 'rgba(230,210,170,' + al.toFixed(3) + ')';
+      g.lineWidth = 0.5 + w * 4;
+      g.beginPath(); g.moveTo(sa.x, sa.y - 30); g.quadraticCurveTo(G.cx, G.cy - 10, sb.x, sb.y - 30); g.stroke();
+    }
+  }
+  // seats & figures sorted by y for depth
+  const order = [0, 1, 2, 3, 4, 5].sort((a, b) => G.seats[a].y - G.seats[b].y);
+  for (const k of order) {
+    const s = G.seats[k];
+    const depth = 0.75 + 0.35 * ((s.y - (G.cy - G.R * 0.62)) / (G.R * 1.24));
+    if (k === 5) {
+      drawSeat(s.x, s.y, depth, !seated, seatStir);
+      if (seated) {
+        g.save(); g.fillStyle = 'rgba(240,230,210,.8)'; g.font = 'italic 12px Georgia'; g.textAlign = 'center';
+        g.fillText('you', s.x, s.y + 24); g.restore();
+      } else {
+        g.save(); g.fillStyle = 'rgba(200,190,170,' + (0.35 + seatStir * 0.5) + ')'; g.font = 'italic 11px Georgia'; g.textAlign = 'center';
+        g.fillText('open seat', s.x, s.y + 24); g.restore();
+      }
+      continue;
+    }
+    drawSeat(s.x, s.y, depth, false, 0);
+    const f = figs[k];
+    if (!f) continue;
+    let alpha = 1;
+    if (pov >= 0 && k !== pov) { const mx = Math.max(1e-3, ...co[pov]); alpha = 0.08 + 0.92 * (co[pov][k] / mx); }
+    let sc = depth;
+    if (seated) { const d = Math.hypot(s.x - me.x, (s.y - me.y) / 0.62) / (G.R * 2); sc *= 1.25 - d * 0.5; }
+    drawFigure(s.x, s.y, f, alpha, sc);
+    g.save(); g.fillStyle = 'rgba(200,190,170,' + (0.25 + f.presence * 0.5) * alpha + ')'; g.font = '11px ui-monospace,Consolas,monospace'; g.textAlign = 'center';
+    g.fillText((k + 1) + ' ' + NAMES[k] + (pov === k ? '  (pov)' : ''), s.x, s.y + 24); g.restore();
+  }
+  g.restore();
+  // HUD: features
+  g.save(); g.font = '11px ui-monospace,Consolas,monospace'; g.fillStyle = 'rgba(160,150,135,.7)';
+  const pn = feat.pitch > 0 ? (() => { const m = Math.round(69 + 12 * Math.log2(feat.pitch / 440)); return NOTE[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1); })() : '-';
+  const y0 = H - 128;
+  g.fillText('rms ' + feat.rms.toFixed(3) + '   centroid ' + feat.centroid.toFixed(0) + ' Hz   pitch ' + pn, 18, y0);
+  g.fillText('flux ' + feat.flux.toFixed(2) + (feat.onset ? '  *onset*' : '') + '   residual ' + feat.residual.toFixed(2), 18, y0 + 16);
+  const lbl = ['sub', 'bass', 'mid', 'high'];
+  for (let k = 0; k < 4; k++) { const v = Math.min(1, feat.bands4[k] * 3); g.fillStyle = 'rgba(201,168,106,.6)'; g.fillRect(18 + k * 46, y0 + 40 - v * 14, 30, v * 14); g.fillStyle = 'rgba(160,150,135,.6)'; g.fillText(lbl[k], 18 + k * 46, y0 + 52); }
+  g.restore();
+}
+
+// ---------------------------------------------------------------- hit testing
+function screenToWorld(px, py) {
+  const G = ringGeom();
+  const ox = W * 0.42, oy = H * (seated ? 0.78 : 0.5);
+  return { x: (px - ox) / cam.s + cam.x, y: (py - oy) / cam.s + cam.y, G };
+}
+function hit(px, py) {
+  const { x, y, G } = screenToWorld(px, py);
+  for (let k = 0; k < 6; k++) { const s = G.seats[k]; if (Math.abs(x - s.x) < 34 && y < s.y + 22 && y > s.y - 100) return k; }
+  return -1;
+}
+cv.addEventListener('click', e => { const k = hit(e.clientX, e.clientY); if (k === 5) takeSeat(); else if (k >= 0) setPov(k); });
+cv.addEventListener('mousemove', e => { cv.style.cursor = hit(e.clientX, e.clientY) >= 0 ? 'pointer' : 'default'; });
+window.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' && e.target.type !== 'range') return;
+  if (e.code === 'Space') { e.preventDefault(); if (!buffer) buildDemo(); else toggle(); }
+  else if (e.key === 'ArrowRight' && buffer) seekTo(Math.min(buffer.duration - 0.1, now() + 5));
+  else if (e.key === 'ArrowLeft' && buffer) seekTo(Math.max(0, now() - 5));
+  else if (e.key >= '1' && e.key <= '5') setPov(+e.key - 1);
+  else if (e.key === '0' || e.key === 's' || e.key === 'S') takeSeat();
+  else if (e.key === 'Escape') { if (seated) takeSeat(); if (pov >= 0) { pov = -1; applyMix(); } }
+  else if (e.key === 'd' || e.key === 'D') buildDemo();
+  else if (e.key === 'o' || e.key === 'O') ui.file.click();
+});
+
+// ---------------------------------------------------------------- loop
+let prevT = performance.now();
+function frame() {
+  const tnow = performance.now(); const dt = Math.min(0.1, (tnow - prevT) / 1000); prevT = tnow;
+  if (ctx && buffer && freqF) {
+    const t = now();
+    if (playing) { const A = analyse(t); updateRoom(t, dt, A); }
+    else { figs.forEach(f => { f.presence *= 0.97; }); }
+    ui.seek.value = Math.round(t / buffer.duration * 1000);
+    ui.time.textContent = fmt(t) + ' / ' + fmt(buffer.duration);
+    if (seated && Math.random() < 0.05) applyMix();
+  }
+  draw(tnow / 1000);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

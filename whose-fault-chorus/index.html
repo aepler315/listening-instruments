@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Whose Fault Was the Chorus</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;background:#05060a;color:#d8dbe6;font-family:Georgia,'Times New Roman',serif;overflow:hidden}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #intro{position:fixed;left:0;right:0;top:34%;text-align:center;pointer-events:none;transition:opacity 2.5s ease}
+  #intro h1{font-weight:normal;letter-spacing:.18em;font-size:clamp(26px,4vw,54px);margin:0;color:#f1ece0;text-shadow:0 0 30px rgba(255,230,190,.35)}
+  #intro p{font-style:italic;opacity:.7;margin-top:14px;font-size:15px}
+  #bar{position:fixed;left:0;right:0;bottom:0;display:flex;gap:10px;align-items:center;padding:10px 16px;background:linear-gradient(transparent,rgba(0,0,0,.75));font-family:system-ui,sans-serif;font-size:12px}
+  button{background:rgba(255,255,255,.06);color:#e7e3d8;border:1px solid rgba(255,255,255,.15);border-radius:4px;padding:6px 11px;cursor:pointer;font:inherit}
+  button:hover{background:rgba(255,255,255,.14)}
+  #seek{flex:1;accent-color:#e9d9b0}
+  #time{min-width:92px;text-align:right;opacity:.7;font-variant-numeric:tabular-nums}
+  #panel{position:fixed;right:14px;top:14px;width:300px;font-family:system-ui,sans-serif;font-size:12px;line-height:1.45;background:rgba(10,12,20,.55);border:1px solid rgba(255,255,255,.08);border-radius:6px;padding:10px 12px;backdrop-filter:blur(4px)}
+  #panel h3{margin:0 0 6px;font:600 11px system-ui;letter-spacing:.14em;text-transform:uppercase;opacity:.6}
+  .tell{margin:5px 0;padding-left:8px;border-left:2px solid}
+  .bio{display:flex;justify-content:space-between;opacity:.85}
+  #mode{position:fixed;left:16px;top:14px;font-family:system-ui,sans-serif;font-size:12px;opacity:.75;letter-spacing:.08em}
+  #drop{position:fixed;inset:0;border:2px dashed rgba(240,220,170,.5);display:none;pointer-events:none}
+  #fossil{position:fixed;inset:8% 20%;background:rgba(6,7,12,.94);border:1px solid rgba(255,255,255,.12);border-radius:8px;display:none;font-family:system-ui,sans-serif;font-size:13px;padding:18px}
+  #fossil canvas{position:relative;width:100%;height:65%;inset:auto}
+  #help{opacity:.5}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="intro"><h1>WHOSE FAULT WAS THE CHORUS</h1><p>Drop a song or press Demo. Press 1-4 to relive the last 20 seconds as Low, Body, Edge or Air.</p></div>
+<div id="mode"></div>
+<div id="panel"><h3>The same moment, four ways</h3><div id="tells"><div style="opacity:.5">Waiting for something to happen...</div></div><h3 style="margin-top:10px">Biographies (caused / claimed)</h3><div id="bios"></div><div id="biasinfo" style="margin-top:6px;opacity:.55"></div></div>
+<div id="bar">
+  <button id="open">Open</button><input type="file" id="file" accept="audio/*,.flac" hidden>
+  <button id="demo">Demo</button><button id="play">Play</button>
+  <input type="range" id="seek" min="0" max="1000" value="0"><span id="time">0:00 / 0:00</span>
+  <button id="fossBtn">Fossil</button>
+  <span id="help">space play - arrows seek - 1-4 POV - esc live - F fossil - R reset grudges</span>
+</div>
+<div id="drop"></div>
+<div id="fossil"><div style="display:flex;justify-content:space-between"><b>Fossil of contested arrows</b><span><button id="fosDl">Save JSON</button> <button id="fosClose">Close</button></span></div><canvas id="fc"></canvas><div id="fosText"></div></div>
+<script>
+'use strict';
+// ---------- constants ----------
+const NAMES=['Low','Body','Edge','Air'];
+const COLORS=[[255,120,70],[240,200,90],[110,220,200],[150,150,255]];
+const BANDS=[[20,200],[200,1500],[1500,6000],[6000,20000]];
+const WINDOW_MS=60, RING_S=20, FOSSIL_KEY='whoseFaultFossil.v1';
+const rgba=(c,a)=>`rgba(${c[0]},${c[1]},${c[2]},${a})`;
+const $=id=>document.getElementById(id);
+const cv=$('c'), g=cv.getContext('2d');
+let W=0,H=0,DPR=1;
+function resize(){DPR=Math.min(2,devicePixelRatio||1);W=innerWidth;H=innerHeight;cv.width=W*DPR;cv.height=H*DPR;g.setTransform(DPR,0,0,DPR,0,0);}
+addEventListener('resize',resize);resize();
+
+// ---------- audio graph ----------
+let ac=null, analyser, anL, anR, splitter, gain, src=null, buffer=null, startedAt=0, offset=0, playing=false, trackName='';
+let fbuf, fprev, fL, fR, tbuf;
+function ensureAC(){
+  if(ac) return;
+  ac=new (window.AudioContext||window.webkitAudioContext)();
+  analyser=ac.createAnalyser();analyser.fftSize=2048;analyser.smoothingTimeConstant=0;
+  anL=ac.createAnalyser();anR=ac.createAnalyser();anL.fftSize=anR.fftSize=2048;anL.smoothingTimeConstant=anR.smoothingTimeConstant=0.3;
+  splitter=ac.createChannelSplitter(2);gain=ac.createGain();
+  gain.connect(analyser);analyser.connect(ac.destination);gain.connect(splitter);splitter.connect(anL,0);splitter.connect(anR,1);
+  fbuf=new Float32Array(analyser.frequencyBinCount);fprev=new Float32Array(analyser.frequencyBinCount);
+  fL=new Float32Array(anL.frequencyBinCount);fR=new Float32Array(anR.frequencyBinCount);tbuf=new Float32Array(analyser.fftSize);
+}
+function now(){return playing? ac.currentTime-startedAt : offset;}
+function play(at){
+  if(!buffer) return; ensureAC(); if(ac.state==='suspended') ac.resume();
+  stopSrc(); src=ac.createBufferSource();src.buffer=buffer;src.connect(gain);
+  offset=Math.max(0,Math.min(at??offset,buffer.duration-0.01));
+  startedAt=ac.currentTime-offset;src.start(0,offset);playing=true;
+  const me=src; src.onended=()=>{ if(me===src&&playing&&now()>=buffer.duration-0.1){playing=false;offset=0;onSongEnd();} };
+  $('play').textContent='Pause';
+}
+function stopSrc(){ if(src){ try{src.onended=null;src.stop();}catch(e){} src.disconnect(); src=null; } }
+function pause(){ if(!playing) return; offset=now(); stopSrc(); playing=false; $('play').textContent='Play'; }
+function seek(t){ const was=playing; resetDetector(); if(was) play(t); else offset=Math.max(0,Math.min(t,buffer?buffer.duration:0)); }
+
+async function loadFile(f){
+  ensureAC(); trackName=f.name;
+  try{ const ab=await f.arrayBuffer(); const b=await ac.decodeAudioData(ab); startSong(b); }
+  catch(e){ setMode('Could not decode '+f.name); }
+}
+function startSong(b){
+  if(buffer&&events.length) onSongEnd(true);
+  stopSrc(); playing=false; buffer=b; offset=0; newSong(); play(0); fadeIntro();
+}
+
+// ---------- demo synthesis ----------
+async function makeDemo(){
+  const SR=44100, DUR=60, oc=new OfflineAudioContext(2,SR*DUR,SR);
+  const master=oc.createGain();master.gain.value=0.55;master.connect(oc.destination);
+  const bpm=104, beat=60/bpm, bar=beat*4;
+  const pan=(p)=>{const s=oc.createStereoPanner();s.pan.value=p;s.connect(master);return s;};
+  const bassOut=pan(-0.55), chordOut=pan(0.05), melOut=pan(0.5), hatOut=pan(0.8), kickOut=pan(0), snOut=pan(-0.15);
+  const mtof=m=>440*Math.pow(2,(m-69)/12);
+  const noise=oc.createBuffer(1,SR,SR);{const d=noise.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;}
+  const SIL0=33.2, SIL1=35.0; // silence
+  const silent=t=>t>=SIL0&&t<SIL1;
+  function tone(out,type,m,t,d,v,att=0.01,det=0){
+    if(silent(t)) return; const o=oc.createOscillator(),e=oc.createGain();o.type=type;o.frequency.value=mtof(m);o.detune.value=det;
+    e.gain.setValueAtTime(0,t);e.gain.linearRampToValueAtTime(v,t+att);e.gain.setTargetAtTime(0,t+d*0.6,d*0.25);
+    o.connect(e);e.connect(out);o.start(t);o.stop(t+d+1);
+  }
+  function kick(t){ if(silent(t))return; const o=oc.createOscillator(),e=oc.createGain();o.frequency.setValueAtTime(140,t);o.frequency.exponentialRampToValueAtTime(42,t+0.12);
+    e.gain.setValueAtTime(0.95,t);e.gain.exponentialRampToValueAtTime(0.001,t+0.35);o.connect(e);e.connect(kickOut);o.start(t);o.stop(t+0.4);}
+  function nz(out,t,d,v,hp){ if(silent(t))return; const s=oc.createBufferSource();s.buffer=noise;const f=oc.createBiquadFilter();f.type='highpass';f.frequency.value=hp;
+    const e=oc.createGain();e.gain.setValueAtTime(v,t);e.gain.exponentialRampToValueAtTime(0.001,t+d);s.connect(f);f.connect(e);e.connect(out);s.start(t,Math.random()*0.5);s.stop(t+d+0.05);}
+  // progression: Am F C G ; tension bar uses clusters
+  const prog=[[57,60,64],[53,57,60],[48,52,55],[55,59,62]];
+  const roots=[33,29,36,31];
+  const motif=[0,3,7,5,3,0,-2,0]; // relative to chord root-ish (scale degrees in semis)
+  let t=0, barIdx=0;
+  while(t<DUR-bar){
+    const sec = t<10?'intro': t<SIL0-bar*1? 'verse' : t<SIL0? 'tension' : t<SIL1? 'silence' : t<52? 'chorus':'outro';
+    const ci=barIdx%4, ch=prog[ci];
+    if(sec==='tension'){
+      // dissonance: cluster + tritone bass, resolving after silence into chorus
+      [56,57,58,63].forEach(m=>tone(chordOut,'sawtooth',m,t,bar*0.95,0.05,0.4,7));
+      tone(bassOut,'triangle',27,t,bar,0.35);tone(bassOut,'triangle',33,t+bar/2,bar/2,0.25);
+      for(let i=0;i<16;i++) nz(snOut,t+i*beat/4,0.08,0.08+i*0.02,1500);
+    } else if(sec!=='silence'){
+      // chords
+      const cv = sec==='intro'?0.035: sec==='chorus'?0.06:0.045;
+      ch.forEach((m,k)=>tone(chordOut, sec==='chorus'?'sawtooth':'triangle', m+(sec==='chorus'?12:0), t, bar*0.95, cv, 0.08, k*4-4));
+      // bass
+      if(sec!=='intro'||t>5){
+        for(let b=0;b<4;b++){
+          const off = sec==='verse' ? (b%2?beat*0.03:0) : 0;
+          tone(bassOut,'triangle',roots[ci]+(b===3&&sec==='chorus'?12:0),t+b*beat+off+(sec==='verse'?0.035:0),beat*0.85,0.4,0.005);
+        }
+      }
+      // melody motif: repeats, varies each 4 bars
+      if(sec!=='intro'||barIdx>=2){
+        const vary = Math.floor(barIdx/4)%3;
+        for(let n=0;n<8;n++){
+          let m = ch[0]+12+motif[(n+vary*2)%8] + (vary===2&&n===7?2:0);
+          const lag = sec==='verse'?0.045:0; // melody trails in verse (Edge/Air answer)
+          if(sec==='chorus'&&n%2===1) continue;
+          tone(melOut,'square',m,t+n*beat/2+lag,beat*(sec==='chorus'?0.9:0.45),sec==='chorus'?0.07:0.05,0.005);
+        }
+      }
+      // drums
+      if(sec!=='intro'){
+        for(let b=0;b<4;b++){
+          if(sec==='chorus'||b%2===0) kick(t+b*beat);
+          if(b%2===1) nz(snOut,t+b*beat+(sec==='verse'?0.02:0),0.18,0.35,1200);
+          for(let h=0;h<2;h++) nz(hatOut,t+b*beat+h*beat/2+(sec==='verse'?-0.015:0),0.04,0.18,7000);
+        }
+        if(sec==='chorus'){ nz(hatOut,t,0.7,0.25,5000); } // crash on every chorus downbeat, all four bands together
+      } else { nz(hatOut,t+bar/2,0.05,0.08,8000); }
+    }
+    t+=bar; barIdx++;
+    if(t>=SIL0&&t<SIL1) t=SIL1; // jump to chorus downbeat right after silence
+  }
+  // final resolution chord
+  [45,57,60,64,69].forEach(m=>tone(chordOut,'triangle',m,t,4,0.06,0.02));kick(t);nz(hatOut,t,1.5,0.2,5000);
+  return oc.startRendering();
+}
+
+// ---------- features ----------
+const F={rms:0,flux:0,centroid:0,chroma:new Float32Array(12),pitch:0,bands:[0,0,0,0]};
+const env=[0,0,0,0], envSlow=[0,0,0,0], bandFlux=[0,0,0,0], fluxAvg=[0,0,0,0], lastOnset=[-9,-9,-9,-9], pans=[0,0,0,0];
+let gFluxAvg=0, lastGlobalOnset=-9;
+function binOf(hz){return Math.round(hz/(ac.sampleRate/2)*analyser.frequencyBinCount);}
+function analyse(t){
+  analyser.getFloatFrequencyData(fbuf); anL.getFloatFrequencyData(fL); anR.getFloatFrequencyData(fR); analyser.getFloatTimeDomainData(tbuf);
+  let s=0; for(let i=0;i<tbuf.length;i++) s+=tbuf[i]*tbuf[i]; F.rms=Math.sqrt(s/tbuf.length);
+  const N=fbuf.length, hzPer=ac.sampleRate/2/N;
+  let flux=0, num=0, den=0, peak=0, peakBin=0; F.chroma.fill(0);
+  const bandE=[0,0,0,0], bandFl=[0,0,0,0], bL=[0,0,0,0], bR=[0,0,0,0];
+  for(let i=1;i<N;i++){
+    const db=fbuf[i]; const mag=db>-160?Math.pow(10,db/20):0; const pm=fprev[i];
+    const d=mag-pm; if(d>0) flux+=d; fprev[i]=mag;
+    const hz=i*hzPer; num+=hz*mag; den+=mag;
+    let b = hz<200?0: hz<1500?1: hz<6000?2:3; if(hz<20) continue;
+    bandE[b]+=mag*mag; if(d>0) bandFl[b]+=d;
+    const l=fL[i]>-160?Math.pow(10,fL[i]/20):0, r=fR[i]>-160?Math.pow(10,fR[i]/20):0; bL[b]+=l; bR[b]+=r;
+    if(hz>60&&hz<2000){ const pc=((Math.round(12*Math.log2(hz/440))%12)+12+9)%12; F.chroma[pc]+=mag; if(mag>peak){peak=mag;peakBin=i;} }
+  }
+  F.flux=flux; F.centroid=den>0?num/den:0;
+  // parabolic interp on dominant peak
+  if(peakBin>1&&peakBin<N-1){const a=fprev[peakBin-1],b=fprev[peakBin],c=fprev[peakBin+1];const p=0.5*(a-c)/(a-2*b+c||1);F.pitch=(peakBin+p)*hzPer;} else F.pitch=0;
+  let cm=0; for(let k=0;k<12;k++) cm=Math.max(cm,F.chroma[k]); if(cm>0) for(let k=0;k<12;k++) F.chroma[k]/=cm;
+  const onsets=[];
+  for(let b=0;b<4;b++){
+    const e=Math.sqrt(bandE[b]); F.bands[b]=e;
+    env[b]+= (e-env[b])*(e>env[b]?0.5:0.08);
+    envSlow[b]+=(e-envSlow[b])*0.01;
+    pans[b]+= (((bR[b]-bL[b])/(bL[b]+bR[b]+1e-9))-pans[b])*0.1;
+    const fl=bandFl[b]; bandFlux[b]=fl;
+    const thr=fluxAvg[b]*1.7+0.002*(b===3?0.3:1);
+    if(fl>thr && t-lastOnset[b]>0.09 && e>envSlow[b]*0.6){ lastOnset[b]=t; onsets.push(b); }
+    fluxAvg[b]+= (fl-fluxAvg[b])*0.12;
+  }
+  if(flux>gFluxAvg*1.8&&t-lastGlobalOnset>0.1) lastGlobalOnset=t; gFluxAvg+=(flux-gFluxAvg)*0.1;
+  return onsets;
+}
+
+// ---------- causality ----------
+let pending=[]; // {band,t}
+let events=[]; // {t,cause,responders:[{b,dt}],shared,contested,spread}
+let caused=[0,0,0,0], claimed=[0,0,0,0], answered=[0,0,0,0], sharedCount=0, contestedPairs={};
+let bias=[0,0,0,0], oldFossil=null;
+const ring=[]; // frames {t,env,pan,c}
+function resetDetector(){ pending=[]; for(let b=0;b<4;b++){lastOnset[b]=-9;} fprev&&fprev.fill(0); }
+function newSong(){
+  events=[];caused=[0,0,0,0];claimed=[0,0,0,0];answered=[0,0,0,0];sharedCount=0;contestedPairs={};ring.length=0;arrows.length=0;pov=-1;resetDetector();
+  loadFossil();
+}
+function loadFossil(){
+  try{ oldFossil=JSON.parse(localStorage.getItem(FOSSIL_KEY)||'null'); }catch(e){ oldFossil=null; }
+  bias=[0,0,0,0];
+  if(oldFossil&&oldFossil.caused){
+    const tot=oldFossil.caused.reduce((a,b)=>a+b,0)||1;
+    // grudge: those who caused more last time get to claim earlier (up to 10ms precedence)
+    for(let b=0;b<4;b++) bias[b]=Math.max(-10,Math.min(10,(oldFossil.caused[b]/tot-0.25)*40));
+  }
+  $('biasinfo').textContent = oldFossil ? 'Old grudges (precedence ms): '+NAMES.map((n,i)=>n+' '+(bias[i]>=0?'+':'')+bias[i].toFixed(1)).join(', ') : 'No fossil yet: the first song starts without grudges.';
+}
+function pushOnsets(list,t){ for(const b of list) pending.push({band:b,t}); }
+function resolvePending(t){
+  // close clusters whose first member is older than the window
+  pending.sort((a,b)=>a.t-b.t);
+  while(pending.length && t-pending[0].t > WINDOW_MS/1000){
+    const first=pending[0].t; const cl=[];
+    for(let i=0;i<pending.length;){ if(pending[i].t-first<=WINDOW_MS/1000){ cl.push(pending[i]); pending.splice(i,1);} else i++; }
+    // de-dupe bands, keep earliest
+    const by={}; cl.forEach(o=>{ if(!(o.band in by)||o.t<by[o.band]) by[o.band]=o.t; });
+    const members=Object.keys(by).map(Number);
+    if(members.length<1) continue;
+    // effective time with grudge bias: positive bias means precedence (earlier)
+    members.sort((a,b)=>(by[a]-bias[a]/1000)-(by[b]-bias[b]/1000));
+    const cause=members[0];
+    const ts=members.map(m=>by[m]); const spread=(Math.max(...ts)-Math.min(...ts))*1000;
+    const shared = members.length===4 && spread<=34;
+    const contested = members.length>1 && Math.abs((by[members[1]]-bias[members[1]]/1000)-(by[cause]-bias[cause]/1000))*1000<12;
+    const ev={t:by[cause],cause,responders:members.slice(1).map(b=>({b,dt:(by[b]-by[cause])*1000})),shared,contested,spread,members};
+    events.push(ev); if(events.length>2000) events.shift();
+    caused[cause]++; members.forEach(m=>claimed[m]++); ev.responders.forEach(r=>answered[r.b]++);
+    if(shared){ sharedCount++; flashShared=1; }
+    if(contested){ const k=cause+'>'+members[1]; contestedPairs[k]=(contestedPairs[k]||0)+1; }
+    ev.responders.forEach(r=>arrows.push({from:cause,to:r.b,born:performance.now(),contested,shared}));
+    if(members.length===1) pulses.push({b:cause,born:performance.now()});
+    tell(ev);
+  }
+}
+
+// ---------- narratives ----------
+function fmt(s){ s=Math.max(0,s); return Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0'); }
+function tell(ev){
+  const at=fmt(ev.t)+'.'+String(Math.floor((ev.t%1)*10));
+  const html=NAMES.map((n,b)=>{
+    const c=rgba(COLORS[b],0.9); let s;
+    const inEv=ev.members.includes(b);
+    if(ev.shared) s=`At ${at} I brought the downbeat. Everyone says they did. They are wrong, and so am I.`;
+    else if(b===ev.cause) s= ev.responders.length? `At ${at} I moved, and ${ev.responders.map(r=>NAMES[r.b]).join(', ')} followed me.` : `At ${at} I spoke and nobody answered.`;
+    else if(inEv){ const r=ev.responders.find(r=>r.b===b); s=`${NAMES[ev.cause]} flinched ${r.dt.toFixed(0)}ms before I struck, because it knew what I was about to do.`+(ev.contested?' It was a close call.':''); }
+    else s=`I wasn't there at ${at}, but I set this up earlier.`+(caused[b]>caused[ev.cause]?' Ask anyone.':'');
+    return `<div class="tell" style="border-color:${c}"><b style="color:${c}">${n}</b> ${s}</div>`;
+  }).join('');
+  $('tells').innerHTML=(ev.shared?'<div style="color:#fff;letter-spacing:.2em;font-size:11px">SHARED CAUSE</div>':'')+html;
+}
+function bios(){
+  $('bios').innerHTML=NAMES.map((n,b)=>`<div class="bio"><span style="color:${rgba(COLORS[b],1)}">${n}</span><span>${caused[b]} / ${claimed[b]}  <span style="opacity:.5">answered ${answered[b]}</span></span></div>`).join('')+
+    `<div class="bio" style="color:#fff"><span>shared cause</span><span>${sharedCount}</span></div>`;
+}
+
+// ---------- visuals ----------
+const arrows=[], pulses=[]; let flashShared=0, pov=-1, povStart=0, povEnd=0, cam={x:0,y:0,z:1}, stars=[];
+for(let i=0;i<220;i++) stars.push({x:Math.random(),y:Math.random(),s:Math.random()*1.2+0.2,p:Math.random()*6});
+const pos=[[0,0],[0,0],[0,0],[0,0]], trail=[[],[],[],[]];
+function figTarget(b,pan,t){
+  const x=W*0.42 + pan*W*0.32 + Math.sin(t*0.3+b*1.7)*W*0.04;
+  const y=H*(0.78-b*0.17) + Math.cos(t*0.23+b)*H*0.02;
+  return [x,y];
+}
+function setMode(s){$('mode').textContent=s;}
+function enterPOV(b){
+  if(!buffer||!ring.length) return;
+  const t=now(); const s=Math.max(0,t-RING_S);
+  pov=b; povStart=s; povEnd=t; setMode(`Replaying ${fmt(s)}-${fmt(t)} as ${NAMES[b]}. Esc returns to live.`);
+  if(playing) play(s); else { offset=s; play(s); }
+}
+function exitPOV(){ if(pov<0) return; pov=-1; setMode(''); }
+function frameAt(t){ // binary search ring
+  let lo=0,hi=ring.length-1; if(hi<0) return null;
+  while(lo<hi){ const m=(lo+hi)>>1; if(ring[m].t<t) lo=m+1; else hi=m; } return ring[lo];
+}
+let lastFrame=performance.now();
+function draw(){
+  requestAnimationFrame(draw);
+  const pnow=performance.now(), dt=Math.min(0.05,(pnow-lastFrame)/1000); lastFrame=pnow;
+  const t=now();
+  let E=env, P=pans;
+  if(ac&&playing){
+    if(pov<0){
+      const on=analyse(t); pushOnsets(on,t); resolvePending(t);
+      ring.push({t,env:env.slice(),pan:pans.slice(),rms:F.rms,centroid:F.centroid,pitch:F.pitch});
+      while(ring.length&&ring[0].t<t-RING_S-1) ring.shift();
+      // protect against seeks backwards
+      if(ring.length>1&&ring[ring.length-2].t>t){ ring.length=0; }
+    } else {
+      analyse(t); // keep analysers primed (fprev) but do not count
+      const fr=frameAt(t); if(fr){E=fr.env;P=fr.pan;}
+      if(t>=povEnd-0.05){ exitPOV(); resetDetector(); }
+    }
+  }
+  // background
+  const mx=Math.max(...E.map((e,i)=>e/(envSlow[i]+1e-4)));
+  g.fillStyle=`rgba(5,6,10,${pov>=0?0.32:0.22})`; g.fillRect(0,0,W,H);
+  // camera
+  let tx=0,ty=0,tz=1;
+  if(pov>=0){ tx=W/2-pos[pov][0]; ty=H/2-pos[pov][1]; tz=1.25; }
+  cam.x+=(tx-cam.x)*0.08; cam.y+=(ty-cam.y)*0.08; cam.z+=(tz-cam.z)*0.06;
+  g.save(); g.translate(W/2,H/2); g.scale(cam.z,cam.z); g.translate(-W/2+cam.x,-H/2+cam.y);
+  // stars
+  for(const s of stars){ const a=0.15+0.15*Math.sin(pnow/900+s.p); g.fillStyle=`rgba(220,220,255,${a})`; g.fillRect(s.x*W*1.4-W*0.2,s.y*H*1.4-H*0.2,s.s,s.s); }
+  // figures positions
+  const scale=[3.5,6,12,30];
+  for(let b=0;b<4;b++){
+    const [x,y]=figTarget(b,P[b],pnow/1000); pos[b][0]+=(x-pos[b][0])*0.1; pos[b][1]+=(y-pos[b][1])*0.1;
+    trail[b].push([pos[b][0],pos[b][1]]); if(trail[b].length>60) trail[b].shift();
+  }
+  // trails
+  for(let b=0;b<4;b++){ g.beginPath(); trail[b].forEach((p,i)=>i?g.lineTo(p[0],p[1]):g.moveTo(p[0],p[1])); g.strokeStyle=rgba(COLORS[b],0.15); g.lineWidth=1; g.stroke(); }
+  // arrows: from cause to responders; in POV, arrows touching POV figure point outward from it
+  for(let i=arrows.length-1;i>=0;i--){
+    const a=arrows[i]; const age=(pnow-a.born)/1000; if(age>3.5){arrows.splice(i,1);continue;}
+    let f=a.from,to=a.to; if(pov>=0&&to===pov){ f=pov; to=a.from; }
+    const A=pos[f],B=pos[to]; const life=1-age/3.5;
+    const mxp=(A[0]+B[0])/2+(B[1]-A[1])*0.25, myp=(A[1]+B[1])/2-(B[0]-A[0])*0.25;
+    const col=a.shared?[255,255,255]:COLORS[f];
+    g.strokeStyle=rgba(col,0.65*life); g.lineWidth=(a.contested?1:2)*(1+life);
+    if(a.contested) g.setLineDash([4,5]); else g.setLineDash([]);
+    g.beginPath(); g.moveTo(A[0],A[1]); g.quadraticCurveTo(mxp,myp,B[0],B[1]); g.stroke(); g.setLineDash([]);
+    // arrowhead traveling
+    const k=Math.min(1,age*2.2); const qx=(1-k)*(1-k)*A[0]+2*(1-k)*k*mxp+k*k*B[0], qy=(1-k)*(1-k)*A[1]+2*(1-k)*k*myp+k*k*B[1];
+    const dx=2*(1-k)*(mxp-A[0])+2*k*(B[0]-mxp), dy=2*(1-k)*(myp-A[1])+2*k*(B[1]-myp), an=Math.atan2(dy,dx);
+    g.fillStyle=rgba(col,0.9*life); g.beginPath(); g.moveTo(qx+Math.cos(an)*9,qy+Math.sin(an)*9); g.lineTo(qx+Math.cos(an+2.5)*7,qy+Math.sin(an+2.5)*7); g.lineTo(qx+Math.cos(an-2.5)*7,qy+Math.sin(an-2.5)*7); g.fill();
+  }
+  // POV replay: draw recorded events in window as arrows recentered
+  if(pov>=0){
+    for(const ev of events){ if(ev.t<t-0.03||ev.t>t+0.0) continue; if(ev._shown===Math.floor(povStart*10)) continue; ev._shown=Math.floor(povStart*10);
+      ev.members.forEach(m=>{ if(m!==pov&&ev.members.includes(pov)) arrows.push({from:pov,to:m,born:pnow,contested:ev.contested,shared:ev.shared}); });
+      if(ev.shared) flashShared=1; tellPOV(ev); }
+  }
+  // figures
+  for(let b=0;b<4;b++){
+    const e=Math.min(1.5,E[b]*scale[b]); const r=14+e*46; const [x,y]=pos[b];
+    const recent=pnow-(lastOnsetP[b]||0);
+    const white=flashShared>0.02?flashShared:0;
+    const c=COLORS[b].map(v=>v+(255-v)*white);
+    const gr=g.createRadialGradient(x,y,0,x,y,r*2.4); gr.addColorStop(0,rgba(c,0.95)); gr.addColorStop(0.25,rgba(c,0.45)); gr.addColorStop(1,rgba(c,0));
+    g.fillStyle=gr; g.beginPath(); g.arc(x,y,r*2.4,0,7); g.fill();
+    g.fillStyle=rgba(c,1); g.beginPath(); g.arc(x,y,4+e*6,0,7); g.fill();
+    if(pov===b){ g.strokeStyle='rgba(255,255,255,.5)'; g.beginPath(); g.arc(x,y,r*2.6+Math.sin(pnow/200)*3,0,7); g.stroke(); }
+    g.fillStyle=rgba(c,0.8); g.font='13px Georgia'; g.textAlign='center'; g.fillText(NAMES[b]+(pov===b?'  (I)':''),x,y+r*2.4+16);
+    g.font='10px system-ui'; g.fillStyle='rgba(220,220,230,.45)'; g.fillText(`caused ${caused[b]}`,x,y+r*2.4+29);
+  }
+  for(let i=pulses.length-1;i>=0;i--){ const p=pulses[i],a=(pnow-p.born)/900; if(a>1){pulses.splice(i,1);continue;} const [x,y]=pos[p.b]; g.strokeStyle=rgba(COLORS[p.b],0.6*(1-a)); g.beginPath(); g.arc(x,y,20+a*70,0,7); g.stroke(); }
+  g.restore();
+  // shared cause signature
+  if(flashShared>0.02){
+    g.fillStyle=`rgba(255,255,255,${flashShared*0.12})`; g.fillRect(0,0,W,H);
+    g.fillStyle=`rgba(255,255,255,${flashShared})`; g.font='italic 22px Georgia'; g.textAlign='center'; g.fillText('shared cause',W*0.42,H*0.12);
+    g.font='12px system-ui'; g.fillStyle=`rgba(255,255,255,${flashShared*0.6})`; g.fillText('all four claim this downbeat',W*0.42,H*0.12+20);
+    flashShared*=Math.pow(0.25,dt);
+  }
+  // HUD: chroma ring & centroid
+  hud(E);
+  if(buffer){ $('time').textContent=fmt(t)+' / '+fmt(buffer.duration); if(!seeking) $('seek').value=Math.round(t/buffer.duration*1000); }
+  if((pnow|0)%10<2) bios();
+}
+const lastOnsetP=[0,0,0,0];
+function tellPOV(ev){
+  const me=pov, n=NAMES[me];
+  const lines=NAMES.map((nm,b)=>{
+    const c=rgba(COLORS[b],0.9); let s;
+    if(b===me) s= ev.members.includes(me)? `I moved and they all answered me${ev.cause!==me?` (the record says ${NAMES[ev.cause]} went first; the record is mistaken)`:''}.` : `I was silent; this was preparation for my next entrance.`;
+    else if(ev.members.includes(b)) s=`answered ${n}.`; else s='waited for '+n+'.';
+    return `<div class="tell" style="border-color:${c}"><b style="color:${c}">${nm}</b> ${s}</div>`;
+  }).join('');
+  $('tells').innerHTML=`<div style="opacity:.6;font-size:11px">AS ${n.toUpperCase()} REMEMBERS ${fmt(ev.t)}</div>`+(ev.shared?'<div style="color:#fff;letter-spacing:.2em;font-size:11px">SHARED CAUSE</div>':'')+lines;
+}
+function hud(E){
+  const cx=54, cy=H-110, R=30;
+  g.save(); g.globalAlpha=0.7;
+  for(let k=0;k<12;k++){ const a=k/12*Math.PI*2-Math.PI/2, v=F.chroma[k]; g.strokeStyle=`hsla(${k*30},70%,65%,${0.2+v*0.8})`; g.lineWidth=3; g.beginPath(); g.moveTo(cx+Math.cos(a)*R,cy+Math.sin(a)*R); g.lineTo(cx+Math.cos(a)*(R+v*16),cy+Math.sin(a)*(R+v*16)); g.stroke(); }
+  g.fillStyle='rgba(220,220,230,.6)'; g.font='10px system-ui'; g.textAlign='left';
+  const pc=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+  const note=F.pitch>30? pc[((Math.round(12*Math.log2(F.pitch/440))+9)%12+12)%12] : '-';
+  g.fillText(`centroid ${F.centroid|0} Hz   pitch ${note} ${F.pitch|0}Hz   rms ${F.rms.toFixed(3)}`,16,H-58);
+  g.restore();
+}
+
+// ---------- fossil ----------
+function fossilData(){
+  const tot=caused.reduce((a,b)=>a+b,0);
+  return {saved:new Date().toISOString(),track:trackName,caused:caused.slice(),claimed:claimed.slice(),answered:answered.slice(),shared:sharedCount,contested:contestedPairs,events:tot,
+    biasApplied:bias.slice()};
+}
+function onSongEnd(silent){
+  if(!events.length) return;
+  const d=fossilData(); try{ localStorage.setItem(FOSSIL_KEY,JSON.stringify(d)); }catch(e){}
+  if(!silent) showFossil(d);
+  $('play').textContent='Play';
+}
+function showFossil(d){
+  d=d||fossilData(); const box=$('fossil'); box.style.display='block'; const fc=$('fc'); const w=fc.clientWidth,h=fc.clientHeight; fc.width=w;fc.height=h; const x=fc.getContext('2d');
+  x.fillStyle='#07080d'; x.fillRect(0,0,w,h);
+  const P=NAMES.map((_,i)=>[w/2+Math.cos(i/4*Math.PI*2-Math.PI/2)*h*0.36,h/2+Math.sin(i/4*Math.PI*2-Math.PI/2)*h*0.36]);
+  const maxC=Math.max(1,...Object.values(d.contested));
+  for(const k in d.contested){ const [a,b]=k.split('>').map(Number); const v=d.contested[k]/maxC; const A=P[a],B=P[b];
+    for(let j=0;j<Math.min(12,d.contested[k]);j++){ const o=(j-6)*4; x.strokeStyle=rgba(COLORS[a],0.08+0.4*v); x.lineWidth=1; x.beginPath(); x.moveTo(A[0],A[1]); x.quadraticCurveTo((A[0]+B[0])/2+o*3,(A[1]+B[1])/2-o*3,B[0],B[1]); x.stroke(); } }
+  P.forEach((p,i)=>{ const r=8+Math.sqrt(d.caused[i])*2.2; x.fillStyle=rgba(COLORS[i],0.85); x.beginPath(); x.arc(p[0],p[1],r,0,7); x.fill(); x.fillStyle='#ddd'; x.font='12px Georgia'; x.textAlign='center'; x.fillText(`${NAMES[i]} ${d.caused[i]}`,p[0],p[1]+r+15); });
+  x.fillStyle='#fff'; x.fillText(`shared cause x${d.shared}`,w/2,h/2);
+  const tot=d.caused.reduce((a,b)=>a+b,0)||1; const nb=d.caused.map(c=>Math.max(-10,Math.min(10,(c/tot-0.25)*40)));
+  $('fosText').innerHTML=`Saved. Next song begins with these grudges: ${NAMES.map((n,i)=>`<span style="color:${rgba(COLORS[i],1)}">${n} ${nb[i]>=0?'+':''}${nb[i].toFixed(1)}ms</span>`).join(' - ')}. ${d.shared} downbeats were everyone's fault.`;
+}
+$('fosDl').onclick=()=>{ const blob=new Blob([JSON.stringify(fossilData(),null,1)],{type:'application/json'}); const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='whose-fault-fossil.json'; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),2000); };
+$('fosClose').onclick=()=>$('fossil').style.display='none';
+$('fossBtn').onclick=()=>{ if($('fossil').style.display==='block') $('fossil').style.display='none'; else showFossil(); };
+
+// ---------- UI ----------
+let seeking=false;
+function fadeIntro(){ $('intro').style.opacity=0; }
+setTimeout(fadeIntro,7000);
+$('open').onclick=()=>$('file').click();
+$('file').onchange=e=>{ if(e.target.files[0]) loadFile(e.target.files[0]); };
+$('demo').onclick=async()=>{ ensureAC(); if(ac.state==='suspended') ac.resume(); setMode('Composing demo...'); const b=await makeDemo(); trackName='demo'; setMode(''); startSong(b); };
+$('play').onclick=()=>{ ensureAC(); if(playing) pause(); else play(); };
+$('seek').oninput=()=>{seeking=true;};
+$('seek').onchange=e=>{ seeking=false; if(buffer){ exitPOV(); seek(e.target.value/1000*buffer.duration);} };
+addEventListener('dragover',e=>{e.preventDefault();$('drop').style.display='block';});
+addEventListener('dragleave',()=>{$('drop').style.display='none';});
+addEventListener('drop',e=>{e.preventDefault();$('drop').style.display='none'; const f=e.dataTransfer.files[0]; if(f) loadFile(f);});
+addEventListener('keydown',e=>{
+  if(e.target.tagName==='INPUT'&&e.target.type!=='range') return;
+  if(e.code==='Space'){ e.preventDefault(); $('play').click(); }
+  else if(e.key==='ArrowRight'&&buffer){ exitPOV(); seek(now()+5); }
+  else if(e.key==='ArrowLeft'&&buffer){ exitPOV(); seek(now()-5); }
+  else if(['1','2','3','4'].includes(e.key)) enterPOV(+e.key-1);
+  else if(e.key==='Escape'){ exitPOV(); $('fossil').style.display='none'; }
+  else if(e.key==='f'||e.key==='F') $('fossBtn').click();
+  else if(e.key==='r'||e.key==='R'){ localStorage.removeItem(FOSSIL_KEY); loadFossil(); }
+  else if(e.key==='d'||e.key==='D') $('demo').click();
+  else if(e.key==='o'||e.key==='O') $('open').click();
+});
+// track per-figure onset times for visuals
+const _push=pushOnsets; pushOnsets=function(l,t){ l.forEach(b=>lastOnsetP[b]=performance.now()); _push(l,t); };
+loadFossil(); bios(); draw();
+</script>
+</body>
+</html>

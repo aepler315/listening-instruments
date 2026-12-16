@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The Remainder's Weather</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;background:#07080a;overflow:hidden;font-family:Georgia,"Times New Roman",serif;color:#cfd2d6}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #gl{z-index:0} #ov{z-index:1;pointer-events:none}
+  #intro{position:fixed;left:0;right:0;top:34%;text-align:center;z-index:3;transition:opacity 2.5s;pointer-events:none}
+  #intro h1{font-weight:normal;letter-spacing:.32em;font-size:30px;margin:0 0 14px;color:#e8e4dc}
+  #intro p{margin:0;font-style:italic;opacity:.7;font-size:15px}
+  #caption{position:fixed;left:50%;top:9%;transform:translateX(-50%);z-index:3;text-align:center;opacity:0;transition:opacity .8s;pointer-events:none}
+  #caption .q{font-size:24px;font-style:italic;color:#efe8da;margin-bottom:10px}
+  #caption .r{font-family:ui-monospace,Consolas,monospace;font-size:12px;letter-spacing:.12em;opacity:.8}
+  #bar{position:fixed;left:0;right:0;bottom:0;z-index:4;display:flex;gap:10px;align-items:center;padding:10px 16px;background:linear-gradient(transparent,rgba(0,0,0,.75));font-family:ui-monospace,Consolas,monospace;font-size:12px}
+  button{background:rgba(255,255,255,.06);color:#d8d4cc;border:1px solid rgba(255,255,255,.18);padding:5px 11px;font:inherit;cursor:pointer;border-radius:3px}
+  button:hover{background:rgba(255,255,255,.14)}
+  #seek{flex:1;accent-color:#a99c86}
+  #hud{position:fixed;right:16px;top:14px;z-index:3;font-family:ui-monospace,Consolas,monospace;font-size:11px;line-height:1.6;text-align:right;opacity:.55;white-space:pre}
+  #drop{position:fixed;inset:0;z-index:5;border:2px dashed rgba(220,210,190,.5);display:none;pointer-events:none}
+  #file{display:none}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="ov"></canvas>
+<div id="intro"><h1>THE REMAINDER'S WEATHER</h1><p>Drop a song (or press Demo). It shapes the object. Click the object to ask what made it.</p></div>
+<div id="caption"><div class="q">What would cast this sound?</div><div class="r" id="capr"></div></div>
+<div id="hud"></div>
+<div id="drop"></div>
+<div id="bar">
+  <button id="open">Open</button><button id="demo">Demo</button><button id="play">Play</button>
+  <span id="tcur">0:00</span><input id="seek" type="range" min="0" max="1000" value="0"><span id="tdur">0:00</span>
+  <button id="reset" title="forget the fossil">Forget</button>
+  <span style="opacity:.5">space · ←/→ · D · O · Esc · R</span>
+  <input id="file" type="file" accept="audio/*,.flac,.mp3,.wav,.ogg,.m4a">
+</div>
+<script>
+"use strict";
+// ======================= constants / state =======================
+const NS = 16;                      // angular sectors of the mass
+const BANDS = ["sub", "bass", "mid", "high"];
+const BAND_RANGES = [[20, 60], [60, 250], [250, 2000], [2000, 16000]];
+const MATERIALS = ["glass", "metal", "wood", "stone", "sand"];
+const FOSSIL_KEY = "remainderWeather.fossil.v1";
+
+const S = {
+  sector: new Float32Array(NS),           // accreted thickness per sector
+  sectorBand: [],                         // per-sector band weight accumulations
+  material: 0.5, materialT: 0.5,
+  rough: 0.3, roughT: 0.3,
+  radius: 0.55, radiusT: 0.55,
+  sag: 0, sagT: 0,
+  fog: 0.15, fogT: 0.15,
+  eroAng: 0, eroAmt: 0,
+  facets: 0,
+  fossil: 0, fossilT: 0,
+  windAng: 0,
+  select: -1, selectGlow: 0,
+  flakes: [], scree: null, mass: 0
+};
+for (let i = 0; i < NS; i++) S.sectorBand.push([0.25, 0.25, 0.25, 0.25]);
+
+// ======================= DOM =======================
+const $ = id => document.getElementById(id);
+const glc = $("gl"), ov = $("ov"), g2 = ov.getContext("2d");
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 1.5);
+  W = innerWidth; H = innerHeight;
+  glc.width = Math.floor(W * DPR * 0.75); glc.height = Math.floor(H * DPR * 0.75);
+  ov.width = Math.floor(W * DPR); ov.height = Math.floor(H * DPR);
+  g2.setTransform(DPR, 0, 0, DPR, 0, 0);
+  S.scree = new Float32Array(Math.ceil(W / 4) + 1);
+}
+addEventListener("resize", resize); resize();
+
+// ======================= WebGL raymarcher =======================
+const gl = glc.getContext("webgl", { antialias: false, premultipliedAlpha: false });
+const VS = `attribute vec2 a;varying vec2 v;void main(){v=a;gl_Position=vec4(a,0.,1.);}`;
+const FS = `precision highp float;
+varying vec2 v;
+uniform vec2 uRes; uniform float uT;
+uniform float uSec[${NS}];
+uniform float uMat, uRough, uRad, uSag, uFog, uEroA, uEroAmt, uFacet, uFossil, uSel, uSelGlow, uPulse;
+uniform vec3 uTint;
+float h3(vec3 p){p=fract(p*0.3183099+.1);p*=17.;return fract(p.x*p.y*p.z*(p.x+p.y+p.z));}
+float vn(vec3 x){vec3 i=floor(x),f=fract(x);f=f*f*(3.-2.*f);
+ return mix(mix(mix(h3(i),h3(i+vec3(1,0,0)),f.x),mix(h3(i+vec3(0,1,0)),h3(i+vec3(1,1,0)),f.x),f.y),
+            mix(mix(h3(i+vec3(0,0,1)),h3(i+vec3(1,0,1)),f.x),mix(h3(i+vec3(0,1,1)),h3(i+vec3(1,1,1)),f.x),f.y),f.z);}
+float fbm(vec3 p){float a=.5,s=0.;for(int i=0;i<4;i++){s+=a*vn(p);p=p*2.03+vec3(1.7,9.2,3.1);a*=.5;}return s;}
+mat3 rotY(float a){float c=cos(a),s=sin(a);return mat3(c,0,s,0,1,0,-s,0,c);}
+float sectorR(vec3 p){
+  float ang=atan(p.y,p.x); float r=0.;float wsum=0.;
+  for(int i=0;i<${NS};i++){
+    float ca=(float(i)+.5)/${NS}.*6.2831853-3.14159265;
+    float d=abs(mod(ang-ca+3.14159265,6.2831853)-3.14159265);
+    float w=exp(-d*d*10.);r+=w*uSec[i];wsum+=w;
+  }
+  return r/max(wsum,1e-3);
+}
+float facetD(vec3 p,float R){
+  float d=-1e3;
+  d=max(d,abs(dot(p,normalize(vec3(1,1,1))))); d=max(d,abs(dot(p,normalize(vec3(-1,1,1)))));
+  d=max(d,abs(dot(p,normalize(vec3(1,-1,1))))); d=max(d,abs(dot(p,normalize(vec3(1,1,-1)))));
+  d=max(d,abs(dot(p,normalize(vec3(0,1,1.618))))); d=max(d,abs(dot(p,normalize(vec3(1.618,0,1)))));
+  d=max(d,abs(dot(p,normalize(vec3(1,1.618,0))))); d=max(d,abs(dot(p,normalize(vec3(0,-1,1.618)))));
+  return d-R*0.86;
+}
+float map(vec3 p){
+  vec3 q=p;
+  // sag: low density pulls the lower body down and outward
+  float below=smoothstep(.3,-1.,q.y);
+  q.y+=uSag*.35*below; q.xz/=1.+uSag*.25*below;
+  float R=uRad+sectorR(q);
+  vec3 r=rotY(uT*.05)*q;
+  float d=length(q)-R;
+  // roughness from centroid
+  float fr=2.+uRough*7.;
+  d+=(fbm(r*fr)-.5)*(.05+uRough*.22)*R;
+  // erosion along stereo axis: grooves carved perpendicular to the wind
+  vec3 ax=vec3(cos(uEroA),sin(uEroA)*.4,sin(uEroA));
+  d+=uEroAmt*.05*smoothstep(.2,1.,abs(sin(dot(r,ax)*14.+fbm(r*3.)*3.)));
+  // crystal facets from stable harmony
+  d=mix(d,max(d-.02,facetD(r,R)),uFacet);
+  return d*.7;
+}
+vec3 nrm(vec3 p){vec2 e=vec2(.002,0);return normalize(vec3(map(p+e.xyy)-map(p-e.xyy),map(p+e.yxy)-map(p-e.yxy),map(p+e.yyx)-map(p-e.yyx)));}
+vec3 env(vec3 d){float u=d.y*.5+.5;return mix(vec3(.02,.025,.03),vec3(.18,.17,.16),u*u)+vec3(.5,.45,.38)*pow(max(dot(d,normalize(vec3(.5,.7,.4))),0.),16.);}
+void main(){
+  vec2 uv=v*vec2(uRes.x/uRes.y,1.);
+  vec3 ro=vec3(0,.05,3.2),rd=normalize(vec3(uv,-1.9));
+  float t=0.;float hit=0.;vec3 p;
+  for(int i=0;i<80;i++){p=ro+rd*t;float d=map(p);if(d<.0015){hit=1.;break;}t+=d;if(t>7.)break;}
+  vec3 bg=mix(vec3(.025,.028,.034),vec3(.07,.07,.075),smoothstep(-1.,1.,uv.y))*(1.-.3*length(uv));
+  vec3 col=bg;
+  if(hit>.5){
+    vec3 n=nrm(p);vec3 L=normalize(vec3(.6,.8,.5));
+    float dif=max(dot(n,L),0.);float amb=.5+.5*n.y;
+    float fres=pow(1.-max(dot(n,-rd),0.),3.);
+    vec3 rf=reflect(rd,n);vec3 h=normalize(L-rd);
+    vec3 rr=rotY(uT*.05)*p;
+    // five material looks, blended
+    float m=uMat*4.;
+    float wG=max(0.,1.-abs(m-0.)),wM=max(0.,1.-abs(m-1.)),wW=max(0.,1.-abs(m-2.)),wS=max(0.,1.-abs(m-3.)),wSa=max(0.,1.-abs(m-4.));
+    vec3 glass=env(refract(rd,n,.7))*vec3(.6,.8,.85)+env(rf)*fres*1.2+pow(max(dot(n,h),0.),90.)*vec3(1.);
+    vec3 metal=env(rf)*vec3(.75,.7,.62)*(.4+fres)+pow(max(dot(n,h),0.),40.)*vec3(.9,.85,.7);
+    float grain=sin(rr.y*40.+fbm(rr*4.)*8.);
+    vec3 wood=mix(vec3(.25,.14,.07),vec3(.45,.28,.14),.5+.5*grain)*(dif*.8+amb*.25)+pow(max(dot(n,h),0.),12.)*.08;
+    vec3 stone=mix(vec3(.22,.21,.2),vec3(.42,.4,.37),fbm(rr*9.))*(dif*.9+amb*.25);
+    vec3 sand=mix(vec3(.5,.42,.3),vec3(.66,.57,.42),h3(floor(rr*120.)))*(dif*.85+amb*.3);
+    col=(glass*wG+metal*wM+wood*wW+stone*wS+sand*wSa)/(wG+wM+wW+wS+wSa+1e-4);
+    col*=uTint;
+    col+=fres*.04;
+    // fossil: cooled, desaturated, mineral
+    float gr=dot(col,vec3(.3,.59,.11));
+    col=mix(col,vec3(gr)*vec3(.85,.9,1.)*1.1,uFossil*.8);
+    // selection glow
+    if(uSel>=0.){
+      float ang=atan(p.y,p.x);float ca=(uSel+.5)/${NS}.*6.2831853-3.14159265;
+      float d=abs(mod(ang-ca+3.14159265,6.2831853)-3.14159265);
+      col+=vec3(1.,.8,.5)*exp(-d*d*30.)*uSelGlow*.45;
+    }
+    col=mix(col,bg,1.-exp(-t*t*uFog*.18));
+  }
+  // mist: reverb tails as volumetric haze around the mass
+  float mist=fbm(vec3(uv*2.2,uT*.07))*fbm(vec3(uv*5.+3.,uT*.11));
+  col+=vec3(.55,.58,.62)*mist*uFog*.35*smoothstep(1.6,.2,length(uv));
+  col+=vec3(.9,.7,.5)*uPulse*.03*smoothstep(1.,0.,length(uv));
+  col=pow(col,vec3(.4545));
+  col+=(h3(vec3(gl_FragCoord.xy,uT))-.5)*.015;
+  gl_FragColor=vec4(col,1.);
+}`;
+function sh(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { console.warn(gl.getShaderInfoLog(s)); }
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog); gl.useProgram(prog);
+const vb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+const aLoc = gl.getAttribLocation(prog, "a"); gl.enableVertexAttribArray(aLoc);
+gl.vertexAttribPointer(aLoc, 2, gl.FLOAT, false, 0, 0);
+const U = {};
+["uRes", "uT", "uMat", "uRough", "uRad", "uSag", "uFog", "uEroA", "uEroAmt", "uFacet", "uFossil", "uSel", "uSelGlow", "uPulse", "uTint"]
+  .forEach(n => U[n] = gl.getUniformLocation(prog, n));
+U.uSec = gl.getUniformLocation(prog, "uSec[0]") || gl.getUniformLocation(prog, "uSec");
+
+// ======================= Audio graph =======================
+let ac = null, an, anL, anR, splitter, dryGain, bandFilter, bandGain;
+let buffer = null, srcNode = null, startAt = 0, offset = 0, playing = false, manualStop = false;
+let trackName = "";
+function ensureAudio() {
+  if (ac) return;
+  ac = new (window.AudioContext || window.webkitAudioContext)();
+  an = ac.createAnalyser(); an.fftSize = 2048; an.smoothingTimeConstant = 0.2;
+  anL = ac.createAnalyser(); anR = ac.createAnalyser(); anL.fftSize = anR.fftSize = 1024;
+  splitter = ac.createChannelSplitter(2);
+  splitter.connect(anL, 0); splitter.connect(anR, 1);
+  dryGain = ac.createGain(); dryGain.connect(ac.destination);
+  bandFilter = ac.createBiquadFilter(); bandGain = ac.createGain(); bandGain.gain.value = 0;
+  bandFilter.connect(bandGain); bandGain.connect(ac.destination);
+}
+function startSource(at) {
+  stopSource();
+  srcNode = ac.createBufferSource(); srcNode.buffer = buffer;
+  srcNode.connect(an); srcNode.connect(splitter); srcNode.connect(dryGain); srcNode.connect(bandFilter);
+  const me = srcNode;
+  srcNode.onended = () => { if (me === srcNode && !manualStop) onTrackEnd(); };
+  manualStop = false;
+  offset = Math.max(0, Math.min(at, buffer.duration - 0.01));
+  startAt = ac.currentTime - offset;
+  srcNode.start(0, offset); playing = true; $("play").textContent = "Pause";
+}
+function stopSource() {
+  if (srcNode) { manualStop = true; try { srcNode.stop(); } catch (e) {} srcNode.disconnect(); srcNode = null; }
+  playing = false; $("play").textContent = "Play";
+}
+function curTime() { return buffer ? (playing ? ac.currentTime - startAt : offset) : 0; }
+function pause() { if (!playing) return; offset = curTime(); stopSource(); }
+function play() { if (!buffer) return; ac.resume(); startSource(offset); }
+function seekTo(t) { if (!buffer) return; const was = playing; offset = Math.max(0, Math.min(t, buffer.duration)); if (was) startSource(offset); }
+
+function loadBuffer(buf, name) {
+  buffer = buf; trackName = name; offset = 0;
+  releaseSolo(true);
+  // fossil seeding: the previous track's cooled remains become the nucleus
+  seedFromFossil();
+  feat.reset();
+  startSource(0); fadeIntro();
+}
+async function loadFile(f) {
+  ensureAudio(); await ac.resume();
+  try {
+    const ab = await f.arrayBuffer();
+    const buf = await ac.decodeAudioData(ab);
+    loadBuffer(buf, f.name);
+  } catch (e) { flashCaption("could not decode " + f.name); }
+}
+
+// ======================= Demo synthesis (~60s) =======================
+async function renderDemo() {
+  const sr = 44100, dur = 62;
+  const oc = new OfflineAudioContext(2, sr * dur, sr);
+  const master = oc.createGain(); master.gain.value = 0.55;
+  // simple feedback-delay "reverb" so tails exist for the fog mapping
+  const dl = oc.createDelay(1), fb = oc.createGain(), lp = oc.createBiquadFilter(), wet = oc.createGain();
+  dl.delayTime.value = 0.23; fb.gain.value = 0.45; lp.frequency.value = 2500; wet.gain.value = 0.35;
+  master.connect(oc.destination); master.connect(dl); dl.connect(lp); lp.connect(fb); fb.connect(dl); lp.connect(wet); wet.connect(oc.destination);
+  const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
+  const pan = (node, p) => { const pn = oc.createStereoPanner(); pn.pan.value = p; node.connect(pn); pn.connect(master); return pn; };
+  function tone(t, d, midi, type, vol, p, att = 0.01, rel = 0.3, det = 0) {
+    const o = oc.createOscillator(), g = oc.createGain();
+    o.type = type; o.frequency.value = mtof(midi); o.detune.value = det;
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(vol, t + att);
+    g.gain.setValueAtTime(vol, t + Math.max(att, d - rel)); g.gain.linearRampToValueAtTime(0, t + d);
+    o.connect(g); pan(g, p); o.start(t); o.stop(t + d + 0.05);
+  }
+  const noiseBuf = oc.createBuffer(1, sr, sr); const nd = noiseBuf.getChannelData(0);
+  for (let i = 0; i < sr; i++) nd[i] = Math.random() * 2 - 1;
+  function noise(t, d, vol, freq, type, p) {
+    const s = oc.createBufferSource(), f = oc.createBiquadFilter(), g = oc.createGain();
+    s.buffer = noiseBuf; f.type = type; f.frequency.value = freq;
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + d);
+    s.connect(f); f.connect(g); pan(g, p); s.start(t); s.stop(t + d + 0.02);
+  }
+  function kick(t) {
+    const o = oc.createOscillator(), g = oc.createGain();
+    o.frequency.setValueAtTime(140, t); o.frequency.exponentialRampToValueAtTime(42, t + 0.15);
+    g.gain.setValueAtTime(0.9, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.4);
+    o.connect(g); pan(g, 0); o.start(t); o.stop(t + 0.45);
+  }
+  const bpm = 92, beat = 60 / bpm, bar = beat * 4;
+  // Am - F - C - G, then dissonant cluster, resolution
+  const prog = [[57, 60, 64], [53, 57, 60], [48, 52, 55], [55, 59, 62]];
+  const motif = [[0, 76, 1], [1, 74, 0.5], [1.5, 72, 0.5], [2, 71, 1], [3, 72, 1]];
+  const silenceStart = 44.0, silenceEnd = 46.5;
+  let barIdx = 0;
+  for (let t = 0.2; t < 60; t += bar, barIdx++) {
+    if (t >= silenceStart - 0.01 && t < silenceEnd) continue;
+    const sec = t;
+    const dissonant = sec > 36 && sec < 44;
+    let ch = prog[barIdx % 4];
+    if (dissonant) ch = [56, 57, 63, 66]; // tense cluster (G#, A, Eb, F#)
+    if (sec >= silenceEnd && sec < silenceEnd + bar) ch = [57, 60, 64, 69]; // resolution to A minor, opened
+    // chords: sustained pads, wide stereo
+    ch.forEach((m, i) => { tone(t, bar * 0.98, m, "triangle", 0.09, i % 2 ? 0.5 : -0.5, 0.4, 0.8, i * 4); tone(t, bar * 0.98, m + 12, "sine", 0.03, i % 2 ? -0.3 : 0.3, 0.6, 0.8); });
+    // bass
+    const root = dissonant ? 44 : ch[0] - 12;
+    for (let b = 0; b < 4; b++) tone(t + b * beat, beat * 0.9, b === 2 ? root + 7 : root, "sawtooth", 0.11, 0, 0.005, 0.15);
+    // melody motif: repeats, varies by transposition and rhythm displacement
+    if (sec > 8) {
+      const v = Math.floor(barIdx / 2) % 3;
+      const shift = v === 1 ? -3 : v === 2 ? 2 : 0;
+      motif.forEach(([bt, m, d], k) => {
+        if (barIdx % 2 && k === 4) return;
+        const mm = dissonant ? m + (k % 2 ? 1 : 0) : m + shift;
+        tone(t + (bt + (v === 2 && k > 1 ? 0.5 : 0)) * beat, d * beat, mm, "square", 0.045, 0.25 * Math.sin(k), 0.01, 0.12);
+      });
+    }
+    // percussion
+    if (sec > 4) for (let b = 0; b < 4; b++) {
+      if (b === 0 || b === 2 || (b === 3 && barIdx % 4 === 3)) kick(t + b * beat);
+      if (b === 1 || b === 3) noise(t + b * beat, 0.18, 0.35, 1800, "bandpass", 0.1);
+      for (let e = 0; e < 2; e++) noise(t + (b + e * 0.5) * beat, 0.05, 0.12, 8000, "highpass", 0.4 * (e ? 1 : -1));
+    }
+  }
+  // final long chord to cool into a fossil
+  [45, 57, 60, 64, 69].forEach((m, i) => tone(56.2, 5.5, m, "sine", 0.08, (i - 2) * 0.3, 0.3, 3));
+  return oc.startRendering();
+}
+async function startDemo() {
+  ensureAudio(); await ac.resume();
+  flashCaption("synthesizing demo…");
+  const buf = await renderDemo();
+  loadBuffer(buf, "demo");
+}
+
+// ======================= Features =======================
+const feat = {
+  freq: new Float32Array(1024), prev: new Float32Array(1024), time: new Float32Array(2048),
+  tL: new Float32Array(1024), tR: new Float32Array(1024),
+  bands: [0, 0, 0, 0], rms: 0, flux: 0, fluxAvg: 0, onset: 0, centroid: 0, flatness: 0,
+  chroma: new Float32Array(12), chromaAvg: new Float32Array(12), stability: 0, stableTime: 0,
+  pitch: 0, stereo: 0, stereoAng: 0, decaySlope: 0, sinceOnset: 9, onsetRms: 0, lastOnset: 0,
+  reset() { this.prev.fill(0); this.chromaAvg.fill(0); this.fluxAvg = 0; this.stableTime = 0; },
+  update(dt) {
+    an.getFloatFrequencyData(this.freq); an.getFloatTimeDomainData(this.time);
+    anL.getFloatTimeDomainData(this.tL); anR.getFloatTimeDomainData(this.tR);
+    const sr = ac.sampleRate, N = this.freq.length, binHz = sr / 2048;
+    const mag = new Float32Array(N);
+    for (let i = 0; i < N; i++) mag[i] = Math.pow(10, this.freq[i] / 20);
+    // RMS
+    let s = 0; for (let i = 0; i < this.time.length; i++) s += this.time[i] * this.time[i];
+    this.rms = Math.sqrt(s / this.time.length);
+    // bands
+    for (let b = 0; b < 4; b++) {
+      const [lo, hi] = BAND_RANGES[b]; let e = 0, c = 0;
+      for (let i = Math.max(1, Math.floor(lo / binHz)); i <= Math.min(N - 1, Math.ceil(hi / binHz)); i++) { e += mag[i] * mag[i]; c++; }
+      this.bands[b] = Math.sqrt(e / Math.max(1, c)) * 30;
+    }
+    // flux, centroid, flatness
+    let fl = 0, num = 0, den = 0, logSum = 0, cnt = 0;
+    for (let i = 1; i < N; i++) {
+      const d = mag[i] - this.prev[i]; if (d > 0) fl += d;
+      num += i * binHz * mag[i]; den += mag[i];
+      if (i * binHz < 12000) { logSum += Math.log(mag[i] + 1e-9); cnt++; }
+      this.prev[i] = mag[i];
+    }
+    const arith = den / (N - 1);
+    this.flux = fl;
+    this.centroid = den > 1e-6 ? num / den : 0;
+    const flat = arith > 1e-7 ? Math.exp(logSum / cnt) / (arith + 1e-12) : 0;
+    this.flatness += (Math.min(1, flat * 4) - this.flatness) * 0.05;
+    // onset detection
+    this.fluxAvg += (fl - this.fluxAvg) * 0.08;
+    this.onset = 0; this.sinceOnset += dt;
+    if (fl > this.fluxAvg * 1.7 + 0.02 && this.sinceOnset > 0.09 && this.rms > 0.01) {
+      this.onset = Math.min(1, (fl - this.fluxAvg) * 3); this.sinceOnset = 0; this.onsetRms = this.rms;
+    }
+    // post-onset decay slope (dB/s): slow decay = reverb tails = fog
+    if (this.sinceOnset > 0.12 && this.sinceOnset < 0.6 && this.onsetRms > 0) {
+      const slope = 20 * Math.log10((this.rms + 1e-6) / this.onsetRms) / this.sinceOnset;
+      this.decaySlope += (slope - this.decaySlope) * 0.1;
+    }
+    // chroma
+    const ch = new Float32Array(12);
+    let pk = 0, pkI = 0;
+    for (let i = 2; i < N; i++) {
+      const f = i * binHz; if (f < 55 || f > 4200) continue;
+      const pc = ((Math.round(12 * Math.log2(f / 440)) % 12) + 12 + 9) % 12; // C=0
+      ch[pc] += mag[i] * mag[i];
+      if (f < 1100 && mag[i] > pk) { pk = mag[i]; pkI = i; }
+    }
+    let mx = 1e-9; for (let i = 0; i < 12; i++) mx = Math.max(mx, ch[i]);
+    let dot = 0, na = 0, nb = 0;
+    const k = Math.min(1, dt / 4);       // ~4 s running average
+    for (let i = 0; i < 12; i++) {
+      this.chroma[i] = ch[i] / mx;
+      this.chromaAvg[i] += (this.chroma[i] - this.chromaAvg[i]) * k;
+      dot += this.chroma[i] * this.chromaAvg[i]; na += this.chroma[i] ** 2; nb += this.chromaAvg[i] ** 2;
+    }
+    this.stability = na > 0 && nb > 0 ? dot / Math.sqrt(na * nb) : 0;
+    this.stableTime = this.stability > 0.88 && this.rms > 0.02 ? this.stableTime + dt : Math.max(0, this.stableTime - dt * 2);
+    // pitch: parabolic-interpolated peak
+    if (pkI > 1 && pkI < N - 1) {
+      const a = mag[pkI - 1], b = mag[pkI], c = mag[pkI + 1];
+      const p = 0.5 * (a - c) / (a - 2 * b + c + 1e-12);
+      this.pitch = (pkI + p) * binHz;
+    }
+    // stereo difference
+    let sd = 0, ss = 0;
+    for (let i = 0; i < this.tL.length; i++) { const l = this.tL[i], r = this.tR[i]; sd += (l - r) * (l - r); ss += (l + r) * (l + r); }
+    this.stereo = Math.sqrt(sd / (ss + 1e-9));
+    let el = 0, er = 0; for (let i = 0; i < this.tL.length; i++) { el += this.tL[i] ** 2; er += this.tR[i] ** 2; }
+    const bal = (er - el) / (er + el + 1e-9);
+    this.stereoAng += (bal * Math.PI * 0.5 + this.stereo * 1.5 - this.stereoAng) * 0.03;
+  }
+};
+
+// ======================= Sculpting (feature -> matter) =======================
+function sculpt(dt) {
+  const f = feat;
+  const active = f.rms > 0.004;
+  // material from flatness: tonal -> glass/metal, noisy -> stone/sand
+  S.materialT = Math.min(1, Math.max(0, (f.flatness - 0.05) * 2.2));
+  S.roughT = Math.min(1, Math.max(0, (f.centroid - 400) / 4500));
+  const subDens = (f.bands[0] * 1.2 + f.bands[1] * 0.6);
+  S.sagT = Math.min(1, subDens * 0.9);
+  S.fogT = Math.min(1.2, Math.max(0.05, 0.6 + f.decaySlope / 60));  // gentle slope (near 0 dB/s) = thick mist
+  if (!active) S.fogT = Math.max(S.fogT, 0.35);
+  const ease = (a, b, r) => a + (b - a) * Math.min(1, r * dt);
+  S.material = ease(S.material, S.materialT, 0.6);
+  S.rough = ease(S.rough, S.roughT, 0.8);
+  S.sag = ease(S.sag, S.sagT, 0.5);
+  S.fog = ease(S.fog, S.fogT, 0.7);
+  S.eroAng = ease(S.eroAng, f.stereoAng, 0.4);
+  S.eroAmt = ease(S.eroAmt, Math.min(1, f.stereo * 2), 0.3);
+  // facets grow while harmony is stable >= ~4s, melt slowly otherwise
+  if (f.stableTime > 4) S.facets = Math.min(1, S.facets + dt * 0.08);
+  else S.facets = Math.max(0, S.facets - dt * 0.015);
+  // accretion: RMS sets radius; wind deposits on a sector
+  S.windAng += dt * (0.4 + f.stereo * 2) + (f.pitch > 0 ? 0.0006 * Math.log2(f.pitch / 110 + 1) : 0);
+  S.radiusT = 0.42 + Math.min(0.35, f.rms * 1.6);
+  S.radius = ease(S.radius, S.radiusT, 0.35);
+  if (active) {
+    const ang = (S.windAng % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
+    const si = Math.floor((ang + Math.PI) / (Math.PI * 2) * NS) % NS;
+    const dep = f.rms * dt * 0.35;
+    S.sector[si] = Math.min(0.45, S.sector[si] + dep);
+    const sb = S.sectorBand[si], tot = f.bands[0] + f.bands[1] + f.bands[2] + f.bands[3] + 1e-9;
+    for (let b = 0; b < 4; b++) sb[b] = sb[b] * 0.985 + (f.bands[b] / tot) * 0.015;
+  }
+  // transients chip flakes off; size by energy
+  if (f.onset > 0) chip(f.onset);
+  // slow settling
+  for (let i = 0; i < NS; i++) S.sector[i] *= (1 - dt * 0.004);
+  S.mass = S.radius ** 3 * 4 + S.sector.reduce((a, b) => a + b, 0) * 0.5;
+}
+function screenCenter() { return [W / 2, H / 2 - 0.05 * H / 2]; }
+function pxPerUnit() { return (H / 2) * 1.9 / 3.2 * 0.95; }
+function chip(energy) {
+  // chip from the most-built sector, preferring the side facing the wind
+  let si = Math.floor(Math.random() * NS);
+  for (let k = 0; k < 3; k++) { const j = Math.floor(Math.random() * NS); if (S.sector[j] > S.sector[si]) si = j; }
+  const loss = Math.min(S.sector[si], 0.01 + energy * 0.03);
+  S.sector[si] -= loss;
+  const [cx, cy] = screenCenter(), ppu = pxPerUnit();
+  const ang = (si + 0.5) / NS * Math.PI * 2 - Math.PI;
+  const r = (S.radius + S.sector[si]) * ppu;
+  const n = 2 + Math.floor(energy * 10);
+  for (let i = 0; i < n; i++) {
+    const a = ang + (Math.random() - 0.5) * 0.4;
+    S.flakes.push({
+      x: cx + Math.cos(a) * r, y: cy - Math.sin(a) * r,
+      vx: Math.cos(a) * (40 + Math.random() * 120 * energy), vy: -Math.sin(a) * (40 + Math.random() * 100) - 30,
+      s: 1 + Math.random() * (2 + energy * 7), rot: Math.random() * 6, vr: (Math.random() - 0.5) * 8,
+      mat: S.material, life: 0
+    });
+  }
+  if (S.flakes.length > 900) S.flakes.splice(0, S.flakes.length - 900);
+}
+function matColor(m, a) {
+  const cols = [[150, 190, 200], [190, 180, 160], [120, 80, 45], [110, 106, 100], [175, 150, 110]];
+  const x = Math.min(3.999, m * 4), i = Math.floor(x), t = x - i;
+  const c = cols[i].map((v, k) => Math.round(v + (cols[i + 1][k] - v) * t));
+  return `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+}
+function drawOverlay(dt) {
+  g2.clearRect(0, 0, W, H);
+  const floorY = H - 60;
+  // flakes
+  for (let i = S.flakes.length - 1; i >= 0; i--) {
+    const p = S.flakes[i];
+    p.vy += 260 * dt; p.vx *= 0.995; p.x += p.vx * dt; p.y += p.vy * dt; p.rot += p.vr * dt; p.life += dt;
+    const col = Math.max(0, Math.min(S.scree.length - 1, Math.floor(p.x / 4)));
+    const ground = floorY - S.scree[col];
+    if (p.y >= ground) {
+      // settle into the scree heightmap, slumping to neighbours (angle of repose)
+      S.scree[col] += p.s * 0.35;
+      for (let k = 0; k < 3; k++) {
+        const c = Math.max(1, Math.min(S.scree.length - 2, col));
+        if (S.scree[c] - S.scree[c - 1] > 2) { S.scree[c] -= 0.5; S.scree[c - 1] += 0.5; }
+        if (S.scree[c] - S.scree[c + 1] > 2) { S.scree[c] -= 0.5; S.scree[c + 1] += 0.5; }
+      }
+      S.flakes.splice(i, 1); continue;
+    }
+    g2.save(); g2.translate(p.x, p.y); g2.rotate(p.rot);
+    g2.fillStyle = matColor(p.mat, 0.85);
+    g2.beginPath(); g2.moveTo(-p.s, -p.s * 0.4); g2.lineTo(p.s * 0.8, -p.s * 0.6); g2.lineTo(p.s * 0.4, p.s * 0.7); g2.closePath(); g2.fill();
+    g2.restore();
+  }
+  // scree pile
+  const grad = g2.createLinearGradient(0, floorY - 80, 0, floorY);
+  grad.addColorStop(0, "rgba(120,112,100,0.55)"); grad.addColorStop(1, "rgba(40,38,36,0.85)");
+  g2.fillStyle = grad; g2.beginPath(); g2.moveTo(0, floorY);
+  for (let i = 0; i < S.scree.length; i++) g2.lineTo(i * 4, floorY - S.scree[i]);
+  g2.lineTo(W, floorY); g2.closePath(); g2.fill();
+  g2.strokeStyle = "rgba(200,190,170,0.12)"; g2.beginPath(); g2.moveTo(0, floorY + 0.5); g2.lineTo(W, floorY + 0.5); g2.stroke();
+}
+
+// ======================= Fossil =======================
+function fossilParams() {
+  return {
+    sector: Array.from(S.sector), material: S.material, rough: S.rough, radius: S.radius,
+    sag: S.sag, facets: S.facets, eroAng: S.eroAng, eroAmt: S.eroAmt,
+    bands: S.sectorBand.map(b => b.slice()), name: trackName, when: Date.now()
+  };
+}
+function onTrackEnd() {
+  playing = false; offset = buffer ? buffer.duration : 0; $("play").textContent = "Play";
+  S.fossilT = 1;
+  try { localStorage.setItem(FOSSIL_KEY, JSON.stringify(fossilParams())); } catch (e) {}
+  flashCaption("it cools. the fossil will seed the next sound.", 4000);
+}
+function seedFromFossil() {
+  S.fossilT = 0;
+  let fo = null;
+  try { fo = JSON.parse(localStorage.getItem(FOSSIL_KEY) || "null"); } catch (e) {}
+  if (fo && Array.isArray(fo.sector) && fo.sector.length === NS) {
+    for (let i = 0; i < NS; i++) { S.sector[i] = fo.sector[i] * 0.7; S.sectorBand[i] = (fo.bands && fo.bands[i]) ? fo.bands[i].slice() : [0.25, 0.25, 0.25, 0.25]; }
+    S.material = fo.material; S.rough = fo.rough; S.radius = fo.radius * 0.9; S.sag = fo.sag;
+    S.facets = fo.facets * 0.6; S.eroAng = fo.eroAng; S.eroAmt = fo.eroAmt;
+    S.fossil = 0.8; // starts as stone remains, then thaws into the new song
+  } else {
+    S.sector.fill(0);
+  }
+}
+
+// ======================= Signature: "What would cast this sound?" =======================
+let soloBand = -1, soloTimer = 0;
+function hitTest(mx, my) {
+  const [cx, cy] = screenCenter(), ppu = pxPerUnit();
+  const dx = mx - cx, dy = cy - my;
+  const ang = Math.atan2(dy, dx);
+  const si = Math.floor((ang + Math.PI) / (Math.PI * 2) * NS) % NS;
+  const r = Math.hypot(dx, dy) / ppu;
+  const rr = S.radius + S.sector[si] + 0.12 + S.rough * 0.1;
+  return r < rr * 1.1 ? si : -1;
+}
+function onObjectClick(si) {
+  if (!buffer) return;
+  pause();
+  S.select = si;
+  const b = S.sectorBand[si]; let band = 0; for (let k = 1; k < 4; k++) if (b[k] > b[band]) band = k;
+  const matName = MATERIALS[Math.min(4, Math.round(S.material * 4))];
+  const edge = S.facets > 0.4 ? "faceted" : S.rough > 0.55 ? "jagged" : S.rough > 0.25 ? "worn" : "smooth";
+  $("capr").textContent = `MATERIAL ${matName.toUpperCase()}  ·  MASS ${S.mass.toFixed(2)}  ·  EDGE ${edge.toUpperCase()}  ·  FORMED BY ${BANDS[band].toUpperCase()} ${BAND_RANGES[band][0]}-${BAND_RANGES[band][1]}Hz`;
+  clearTimeout(capTimer); $("caption").querySelector(".q").style.display = ""; $("caption").style.opacity = 1;
+  clearTimeout(soloTimer);
+  soloTimer = setTimeout(() => {
+    soloBand = band;
+    const [lo, hi] = BAND_RANGES[band];
+    if (band === 0) { bandFilter.type = "lowpass"; bandFilter.frequency.value = hi; bandFilter.Q.value = 0.9; }
+    else if (band === 3) { bandFilter.type = "highpass"; bandFilter.frequency.value = lo; bandFilter.Q.value = 0.7; }
+    else { bandFilter.type = "bandpass"; bandFilter.frequency.value = Math.sqrt(lo * hi); bandFilter.Q.value = Math.sqrt(lo * hi) / (hi - lo) * 1.2; }
+    dryGain.gain.setValueAtTime(0, ac.currentTime);
+    bandGain.gain.setValueAtTime(band === 0 ? 2.5 : 1.6, ac.currentTime);
+    play();
+  }, 1600);
+}
+function releaseSolo(silent) {
+  clearTimeout(soloTimer);
+  S.select = -1; soloBand = -1;
+  if (ac) { dryGain.gain.setValueAtTime(1, ac.currentTime); bandGain.gain.setValueAtTime(0, ac.currentTime); }
+  if (!silent) $("caption").style.opacity = 0;
+}
+let capTimer = 0;
+function flashCaption(text, ms = 2200) {
+  if (S.select >= 0) return;
+  $("capr").textContent = text; $("caption").querySelector(".q").style.display = "none";
+  $("caption").style.opacity = 1; clearTimeout(capTimer);
+  capTimer = setTimeout(() => { $("caption").style.opacity = 0; setTimeout(() => $("caption").querySelector(".q").style.display = "", 900); }, ms);
+}
+
+// ======================= UI wiring =======================
+let introFaded = false;
+function fadeIntro() { if (introFaded) return; introFaded = true; $("intro").style.opacity = 0; }
+setTimeout(fadeIntro, 9000);
+$("open").onclick = () => $("file").click();
+$("file").onchange = e => { if (e.target.files[0]) loadFile(e.target.files[0]); };
+$("demo").onclick = () => startDemo();
+$("play").onclick = () => togglePlay();
+$("reset").onclick = () => { try { localStorage.removeItem(FOSSIL_KEY); } catch (e) {} S.sector.fill(0); S.facets = 0; S.fossil = 0; S.fossilT = 0; S.scree.fill(0); S.flakes.length = 0; flashCaption("the fossil is forgotten"); };
+function togglePlay() {
+  if (!buffer) { startDemo(); return; }
+  if (S.select >= 0) { releaseSolo(); }
+  if (playing) pause(); else { if (offset >= buffer.duration - 0.05) { offset = 0; seedFromFossil(); } S.fossilT = 0; play(); }
+}
+let seeking = false;
+$("seek").addEventListener("input", () => { seeking = true; });
+$("seek").addEventListener("change", () => { if (buffer) seekTo($("seek").value / 1000 * buffer.duration); seeking = false; });
+addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" && e.target.type !== "range") return;
+  if (e.code === "Space") { e.preventDefault(); togglePlay(); }
+  else if (e.code === "ArrowRight") seekTo(curTime() + 5);
+  else if (e.code === "ArrowLeft") seekTo(curTime() - 5);
+  else if (e.key === "d" || e.key === "D") startDemo();
+  else if (e.key === "o" || e.key === "O") $("file").click();
+  else if (e.key === "r" || e.key === "R") $("reset").click();
+  else if (e.code === "Escape") { if (S.select >= 0) { releaseSolo(); play(); } }
+});
+ov.style.pointerEvents = "none";
+glc.addEventListener("click", e => {
+  const si = hitTest(e.clientX, e.clientY);
+  if (si >= 0) onObjectClick(si);
+  else if (S.select >= 0) { releaseSolo(); play(); }
+});
+glc.addEventListener("mousemove", e => { glc.style.cursor = hitTest(e.clientX, e.clientY) >= 0 ? "help" : "default"; });
+addEventListener("dragover", e => { e.preventDefault(); $("drop").style.display = "block"; });
+addEventListener("dragleave", e => { if (e.target === document.documentElement || !e.relatedTarget) $("drop").style.display = "none"; });
+addEventListener("drop", e => { e.preventDefault(); $("drop").style.display = "none"; const f = e.dataTransfer.files[0]; if (f) loadFile(f); });
+const fmt = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
+
+// show any existing fossil on first load
+seedFromFossil(); if (S.fossil > 0) S.fossilT = 1;
+
+// ======================= Loop =======================
+let last = performance.now(), T0 = last, pulse = 0;
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (ac && playing) { feat.update(dt); sculpt(dt); pulse = Math.max(pulse * 0.9, feat.onset); }
+  else { pulse *= 0.9; S.fog += (0.3 - S.fog) * dt * 0.3; }
+  S.fossil += (S.fossilT - S.fossil) * Math.min(1, dt * (S.fossilT > S.fossil ? 0.4 : 0.25));
+  S.selectGlow += ((S.select >= 0 ? 1 : 0) - S.selectGlow) * Math.min(1, dt * 4);
+  // uniforms
+  gl.viewport(0, 0, glc.width, glc.height);
+  gl.uniform2f(U.uRes, glc.width, glc.height);
+  gl.uniform1f(U.uT, (now - T0) / 1000);
+  gl.uniform1fv(U.uSec, S.sector);
+  gl.uniform1f(U.uMat, S.material); gl.uniform1f(U.uRough, S.rough); gl.uniform1f(U.uRad, S.radius);
+  gl.uniform1f(U.uSag, S.sag); gl.uniform1f(U.uFog, S.fog); gl.uniform1f(U.uEroA, S.eroAng);
+  gl.uniform1f(U.uEroAmt, S.eroAmt); gl.uniform1f(U.uFacet, S.facets); gl.uniform1f(U.uFossil, S.fossil);
+  gl.uniform1f(U.uSel, S.select); gl.uniform1f(U.uSelGlow, S.selectGlow); gl.uniform1f(U.uPulse, pulse);
+  const warm = 1 - S.fossil;
+  gl.uniform3f(U.uTint, 1 + 0.06 * warm, 1, 1 - 0.05 * warm);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  drawOverlay(dt);
+  // transport + HUD
+  if (buffer) {
+    const t = curTime();
+    $("tcur").textContent = fmt(Math.min(t, buffer.duration)); $("tdur").textContent = fmt(buffer.duration);
+    if (!seeking) $("seek").value = Math.round(Math.min(1, t / buffer.duration) * 1000);
+  }
+  const f = feat;
+  const ci = f.chroma.indexOf(Math.max(...f.chroma));
+  $("hud").textContent = [
+    trackName ? trackName : "—",
+    `rms ${f.rms.toFixed(3)}  flux ${f.flux.toFixed(2)}`,
+    `centroid ${Math.round(f.centroid)}Hz  flat ${f.flatness.toFixed(2)}`,
+    `pitch ${f.pitch ? Math.round(f.pitch) + "Hz" : "-"}  chroma ${"C C# D D# E F F# G G# A A# B".split(" ")[ci]}`,
+    `stable ${f.stableTime.toFixed(1)}s  decay ${f.decaySlope.toFixed(0)}dB/s`,
+    `sub ${f.bands[0].toFixed(2)} bass ${f.bands[1].toFixed(2)} mid ${f.bands[2].toFixed(2)} high ${f.bands[3].toFixed(2)}`,
+    `material ${MATERIALS[Math.min(4, Math.round(S.material * 4))]}  facets ${(S.facets * 100).toFixed(0)}%`,
+    soloBand >= 0 ? `solo: ${BANDS[soloBand]}` : ""
+  ].join("\n");
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

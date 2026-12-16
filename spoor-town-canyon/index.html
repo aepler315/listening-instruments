@@ -1,0 +1,610 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Spoor Town</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;background:#06060a;color:#d8d2c4;font-family:Georgia,"Times New Roman",serif;overflow:hidden}
+  canvas{display:block;position:fixed;inset:0;width:100%;height:100%}
+  #overlay{position:fixed;left:0;right:0;top:30%;text-align:center;pointer-events:none;transition:opacity 2.5s ease}
+  #overlay h1{font-weight:normal;font-size:64px;letter-spacing:.35em;margin:0;color:#f1e4c8;text-shadow:0 0 30px #c8913a55}
+  #overlay p{font-size:16px;letter-spacing:.12em;opacity:.7;font-style:italic}
+  #bar{position:fixed;left:0;right:0;bottom:0;padding:10px 16px;display:flex;gap:10px;align-items:center;background:linear-gradient(transparent,#000c);font:13px system-ui,sans-serif}
+  button{background:#1a1712;color:#e8dcc0;border:1px solid #4a3f2c;border-radius:4px;padding:6px 12px;cursor:pointer;font:inherit}
+  button:hover{background:#2a2418}
+  #seek{flex:1;accent-color:#c8913a}
+  #time{min-width:96px;text-align:right;opacity:.7;font-variant-numeric:tabular-nums}
+  #hud{position:fixed;top:12px;left:16px;font:12px system-ui,sans-serif;opacity:.55;line-height:1.5;pointer-events:none}
+  #liner{position:fixed;right:24px;top:24px;width:340px;max-height:70%;overflow:auto;background:#efe6d2;color:#2a2116;padding:18px 20px;font-size:14px;line-height:1.5;box-shadow:0 10px 40px #000a;transform:translateY(-120%);transition:transform 1.4s cubic-bezier(.2,.8,.2,1);white-space:pre-wrap;font-family:"Courier New",monospace}
+  #liner.show{transform:none}
+  #liner h2{margin:0 0 8px;font-family:Georgia,serif;font-size:18px;letter-spacing:.1em}
+  #drop{position:fixed;inset:0;border:3px dashed #c8913a;display:none;pointer-events:none}
+  #file{display:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="overlay"><h1>SPOOR TOWN</h1><p>Drop a song onto the turntable, or press D for the demo. The streets will remember how it goes.</p></div>
+<div id="hud"></div>
+<pre id="liner"></pre>
+<div id="drop"></div>
+<div id="bar">
+  <button id="demoBtn" title="D">Demo</button>
+  <button id="openBtn" title="O">Open file</button>
+  <button id="playBtn" title="Space">Play</button>
+  <input id="seek" type="range" min="0" max="1000" value="0">
+  <span id="time">0:00 / 0:00</span>
+  <button id="linerBtn" title="L">Liner note</button>
+  <button id="resetBtn" title="R">Forget streets</button>
+  <input id="file" type="file" accept="audio/*,.flac,.mp3,.wav,.ogg,.m4a">
+</div>
+<script>
+'use strict';
+// ---------------------------------------------------------------- setup
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+function resize(){ DPR = Math.min(2, window.devicePixelRatio||1); W = innerWidth; H = innerHeight; cv.width = W*DPR; cv.height = H*DPR; g.setTransform(DPR,0,0,DPR,0,0); }
+addEventListener('resize', resize); resize();
+const $ = id => document.getElementById(id);
+const TAU = Math.PI*2;
+const clamp = (x,a,b) => x<a?a:x>b?b:x;
+const lerp = (a,b,t) => a+(b-a)*t;
+
+let ac = null, analyser, anL, anR, splitter, gainNode;
+let buffer = null, srcNode = null, startedAt = 0, pausedAt = 0, playing = false;
+let songKey = 'none', songName = '';
+const FFT = 4096;
+let freq, prevMag, mag, timeD, timeL, timeR;
+
+function ensureAudio(){
+  if (ac) return;
+  ac = new (window.AudioContext||window.webkitAudioContext)();
+  analyser = ac.createAnalyser(); analyser.fftSize = FFT; analyser.smoothingTimeConstant = 0.0;
+  splitter = ac.createChannelSplitter(2);
+  anL = ac.createAnalyser(); anR = ac.createAnalyser(); anL.fftSize = anR.fftSize = 1024;
+  gainNode = ac.createGain();
+  gainNode.connect(analyser); analyser.connect(ac.destination);
+  gainNode.connect(splitter); splitter.connect(anL,0); splitter.connect(anR,1);
+  freq = new Float32Array(analyser.frequencyBinCount);
+  mag = new Float32Array(analyser.frequencyBinCount);
+  prevMag = new Float32Array(analyser.frequencyBinCount);
+  timeD = new Float32Array(FFT); timeL = new Float32Array(1024); timeR = new Float32Array(1024);
+}
+
+function curTime(){ return playing ? ac.currentTime - startedAt : pausedAt; }
+function play(){
+  if (!buffer) return; ensureAudio(); if (ac.state==='suspended') ac.resume();
+  stopSrc();
+  srcNode = ac.createBufferSource(); srcNode.buffer = buffer; srcNode.connect(gainNode);
+  const off = clamp(pausedAt, 0, buffer.duration-0.01);
+  srcNode.start(0, off); startedAt = ac.currentTime - off; playing = true;
+  const me = srcNode;
+  srcNode.onended = () => { if (srcNode===me && playing && curTime() >= buffer.duration-0.15) { playing=false; pausedAt=0; songEnded(); updatePlayBtn(); } };
+  updatePlayBtn();
+}
+function stopSrc(){ if (srcNode){ const s=srcNode; srcNode=null; try{s.onended=null;s.stop();}catch(e){} } }
+function pause(){ if(!playing) return; pausedAt = curTime(); playing=false; stopSrc(); updatePlayBtn(); }
+function toggle(){ if (!buffer) { startDemo(); return; } playing ? pause() : play(); }
+function seekTo(t){ if(!buffer) return; const was = playing; pausedAt = clamp(t,0,buffer.duration-0.05); if (was) play(); else updatePlayBtn(); resetTransient(); }
+function updatePlayBtn(){ $('playBtn').textContent = playing ? 'Pause' : 'Play'; }
+
+// ---------------------------------------------------------------- loading
+async function hashBuf(ab){
+  const u = new Uint8Array(ab); let h = 2166136261>>>0; const step = Math.max(1, Math.floor(u.length/65536));
+  for (let i=0;i<u.length;i+=step){ h ^= u[i]; h = Math.imul(h,16777619)>>>0; }
+  return 'h'+h.toString(36)+'_'+u.length.toString(36);
+}
+async function loadFile(f){
+  ensureAudio(); hideOverlay();
+  const ab = await f.arrayBuffer();
+  const key = await hashBuf(ab);
+  try {
+    const buf = await ac.decodeAudioData(ab.slice(0));
+    beginSong(buf, key, f.name.replace(/\.[^.]+$/,''));
+  } catch(e){ flashMsg('Could not decode that file.'); }
+}
+$('openBtn').onclick = () => $('file').click();
+$('file').onchange = e => { if (e.target.files[0]) loadFile(e.target.files[0]); };
+addEventListener('dragover', e => { e.preventDefault(); $('drop').style.display='block'; });
+addEventListener('dragleave', () => $('drop').style.display='none');
+addEventListener('drop', e => { e.preventDefault(); $('drop').style.display='none'; const f = e.dataTransfer.files[0]; if (f) loadFile(f); });
+
+// ---------------------------------------------------------------- demo synth
+async function renderDemo(){
+  const sr = 44100, dur = 62, bpm = 104, beat = 60/bpm, bar = beat*4;
+  const oc = new OfflineAudioContext(2, sr*dur, sr);
+  const master = oc.createGain(); master.gain.value = 0.55; master.connect(oc.destination);
+  const pan = p => { const s = oc.createStereoPanner(); s.pan.value = p; s.connect(master); return s; };
+  const busB = pan(0), busC = pan(-0.35), busM = pan(0.3), busD = pan(0), busH = pan(0.45);
+  const mtof = m => 440*Math.pow(2,(m-69)/12);
+  const noiseBuf = oc.createBuffer(1, sr, sr); const nd = noiseBuf.getChannelData(0); for (let i=0;i<sr;i++) nd[i]=Math.random()*2-1;
+  function tone(t, m, len, type, vol, out, att=0.01, det=0){
+    const o = oc.createOscillator(), e = oc.createGain();
+    o.type = type; o.frequency.value = mtof(m); o.detune.value = det;
+    e.gain.setValueAtTime(0,t); e.gain.linearRampToValueAtTime(vol,t+att); e.gain.setTargetAtTime(0, t+len*0.7, len*0.25);
+    o.connect(e); e.connect(out); o.start(t); o.stop(t+len+0.6);
+  }
+  function kick(t){ const o=oc.createOscillator(), e=oc.createGain(); o.frequency.setValueAtTime(140,t); o.frequency.exponentialRampToValueAtTime(42,t+0.12); e.gain.setValueAtTime(0.9,t); e.gain.exponentialRampToValueAtTime(0.001,t+0.35); o.connect(e); e.connect(busD); o.start(t); o.stop(t+0.4); }
+  function noise(t, len, vol, hp, out){ const s=oc.createBufferSource(); s.buffer=noiseBuf; const f=oc.createBiquadFilter(); f.type='highpass'; f.frequency.value=hp; const e=oc.createGain(); e.gain.setValueAtTime(vol,t); e.gain.exponentialRampToValueAtTime(0.001,t+len); s.connect(f); f.connect(e); e.connect(out); s.start(t, Math.random()*0.5); s.stop(t+len+0.05); }
+  // sections in bars: intro 0-3, verse 4-11, chorus 12-17, bridge(dissonance) 18-19, silence 20-21(partial), final chorus 22-27
+  const prog = { // chord roots (midi) per bar in a 4-bar cycle
+    verse: [[57,60,64],[53,57,60],[48,52,55],[55,59,62]],   // Am F C G
+    chorus:[[53,57,60],[48,52,55],[55,59,62],[57,60,64]],   // F C G Am
+  };
+  const hook = [[0,76],[0.5,74],[1,72],[1.5,74],[2,76],[2.5,76],[3,76]]; // beats, midi (repeated chorus hook)
+  const hook2= [[0,74],[0.5,72],[1,71],[1.5,72],[2,74],[3,79]];
+  const verseMotif = [[0,69],[1,72],[1.5,71],[2,69],[3,64]];
+  const totalBars = Math.floor(dur/bar);
+  for (let b=0;b<totalBars;b++){
+    const t0 = b*bar + 0.05;
+    let sec = b<4?'intro':b<12?'verse':b<18?'chorus':b<20?'bridge':b<21?'silence':'final';
+    if (b>=28) sec='outro';
+    if (sec==='silence') continue; // a full bar+ of silence
+    const silentTail = (b===20);
+    let chord;
+    if (sec==='bridge') chord = b===18 ? [59,62,65,71] : [58,64,67,70];   // Bdim7-ish / tritone cluster
+    else if (sec==='intro'||sec==='verse'||sec==='outro') chord = prog.verse[b%4];
+    else chord = prog.chorus[b%4];
+    // resolution: first bar after the silence lands on clean C major
+    if (b===21) chord = [48,52,55];
+    // chords
+    const cv = sec==='intro'?0.05:sec==='bridge'?0.07:0.06;
+    for (const m of chord) { tone(t0, m, bar*0.95, 'triangle', cv, busC, 0.08, -4); tone(t0, m+12, bar*0.9, 'sine', cv*0.4, busC, 0.2, 5); }
+    if (sec==='outro') continue;
+    // bass
+    const root = chord[0]-24;
+    for (let k=0;k<4;k++) tone(t0+k*beat, k===2?root+7:root, beat*0.85, 'sawtooth', sec==='intro'?0.0:0.11, busB, 0.005);
+    // drums
+    if (sec!=='intro'){
+      for (let k=0;k<4;k++){
+        if (k===0||k===2||(sec!=='verse'&&k===3&&b%2)) kick(t0+k*beat);
+        if (k===1||k===3) noise(t0+k*beat, 0.18, 0.35, 1500, busD);
+        noise(t0+k*beat, 0.04, 0.12, 7000, busH); noise(t0+(k+0.5)*beat, 0.03, 0.08, 8000, busH);
+      }
+    } else { noise(t0, 0.04, 0.08, 7000, busH); noise(t0+2*beat, 0.04, 0.08, 7000, busH); }
+    // melody
+    let mel = null, tr = 0;
+    if (sec==='verse') { mel = verseMotif; tr = (b%4===3)? -2 : (b>=8? 0:0); if (b%2) mel = verseMotif.map(([x,m],i)=>[x, i===4? m+3 : m]); }
+    if (sec==='chorus'||sec==='final') mel = (b%2===0)? hook : hook2;
+    if (sec==='bridge') mel = [[0,77],[1,76],[2,77],[3,71]];
+    if (mel) for (const [x,m] of mel) { tone(t0+x*beat, m+tr, beat*0.55, 'square', 0.05, busM, 0.01); tone(t0+x*beat, m+tr+12, beat*0.4, 'sine', 0.025, busM, 0.01, 7); }
+  }
+  return oc.startRendering();
+}
+async function startDemo(){
+  ensureAudio(); hideOverlay(); if (ac.state==='suspended') ac.resume();
+  flashMsg('Composing the demo...');
+  const buf = await renderDemo();
+  beginSong(buf, 'demo-v1', 'Demo: A Town That Remembers');
+}
+$('demoBtn').onclick = startDemo;
+
+// ---------------------------------------------------------------- persistent groove
+const GA = 360, GP = 12;
+let groove = new Float32Array(GA*GP);   // depth of street at (angle, pitch class)
+let playCount = 0;
+function loadGroove(key){
+  groove = new Float32Array(GA*GP); playCount = 0;
+  try {
+    const s = localStorage.getItem('spoor:'+key);
+    if (s){ const o = JSON.parse(s); playCount = o.plays|0; const bin = atob(o.g); const u = new Uint8Array(bin.length); for (let i=0;i<bin.length;i++) u[i]=bin.charCodeAt(i); const f = new Float32Array(u.buffer); if (f.length===groove.length) groove.set(f); }
+  } catch(e){}
+}
+function saveGroove(){
+  if (songKey==='none') return;
+  try {
+    const u = new Uint8Array(groove.buffer); let s=''; for (let i=0;i<u.length;i+=4096) s += String.fromCharCode.apply(null, u.subarray(i,i+4096));
+    localStorage.setItem('spoor:'+songKey, JSON.stringify({plays:playCount, g:btoa(s)}));
+  } catch(e){}
+}
+$('resetBtn').onclick = () => { groove.fill(0); playCount = 0; saveGroove(); flashMsg('The streets are smooth again.'); };
+
+// ---------------------------------------------------------------- feature state
+const F = { sub:0, bass:0, mid:0, high:0, rms:0, flux:0, centroid:0, chroma:new Float32Array(12), pitch:0, pc:0, octave:4, onset:false, lamp:0, balance:0 };
+const FLUX_N = 360; // ~6s at 60fps
+let fluxHist = new Float32Array(FLUX_N), fluxTimes = new Float64Array(FLUX_N), fluxIdx = 0, fluxMean = 0, fluxVar = 0;
+let beatPeriod = 60/110, beatPhase0 = 0, lastBeatIdx = -1, lastOnsetTime = -9, lastTempoCalc = 0, tempoConf = 0;
+let strobe = 0, strobeConfirmed = false, beatTime = 0;
+let quietSince = -1, windowsLit = 0, listening = 0;
+let barChroma = new Float32Array(12), barBlocks = [], blockHistory = [], curSimilarity = 0, lastBarNum = -1;
+let coLog = [], lastCoLog = 0, coCounts = {}, loudHist = [];
+let tilt = 0, angle = 0, lastT = 0, maxRmsSeen = 0.05;
+let footprints = [];
+let finalChorus = 0;
+
+function resetTransient(){ fluxHist.fill(0); quietSince=-1; footprints.length=0; barBlocks.length=0; barChroma.fill(0); lastBarNum=-1; }
+
+function beginSong(buf, key, name){
+  pause(); buffer = buf; songKey = key; songName = name; pausedAt = 0;
+  loadGroove(key); resetTransient(); blockHistory = []; coLog = []; coCounts = {}; loudHist = []; maxRmsSeen = 0.05;
+  $('liner').classList.remove('show');
+  play();
+  flashMsg(name + (playCount ? '  —  play ' + (playCount+1) + '; the streets remember' : '  —  first play'));
+}
+
+const BANDS = { sub:[20,60], bass:[60,250], mid:[250,2000], high:[2000,12000] };
+function bandE(lo,hi,sr){ const bw = sr/FFT; let a = Math.floor(lo/bw), b = Math.min(mag.length-1, Math.ceil(hi/bw)), s=0; for (let i=a;i<=b;i++) s+=mag[i]*mag[i]; return Math.sqrt(s/(b-a+1)); }
+
+function analyse(t){
+  const sr = ac.sampleRate;
+  analyser.getFloatFrequencyData(freq);
+  analyser.getFloatTimeDomainData(timeD);
+  anL.getFloatTimeDomainData(timeL); anR.getFloatTimeDomainData(timeR);
+  let flux = 0, cNum = 0, cDen = 0;
+  for (let i=1;i<freq.length;i++){
+    const m = freq[i] > -140 ? Math.pow(10, freq[i]/20) : 0; mag[i] = m;
+    const d = m - prevMag[i]; if (d>0) flux += d;
+    cNum += i*m; cDen += m; prevMag[i] = m;
+  }
+  let rs=0; for (let i=0;i<timeD.length;i++) rs+=timeD[i]*timeD[i]; F.rms = Math.sqrt(rs/timeD.length);
+  let l=0,r=0; for (let i=0;i<1024;i++){ l+=timeL[i]*timeL[i]; r+=timeR[i]*timeR[i]; }
+  F.balance = (Math.sqrt(r)-Math.sqrt(l))/(Math.sqrt(r)+Math.sqrt(l)+1e-6);
+  F.sub = bandE(20,60,sr); F.bass = bandE(60,250,sr); F.mid = bandE(250,2000,sr); F.high = bandE(2000,12000,sr);
+  F.lamp = bandE(40,200,sr);
+  F.centroid = cDen>0 ? (cNum/cDen)*sr/FFT : 0;
+  // chroma 12-bin over 55Hz..4kHz
+  const ch = new Float32Array(12); const bw = sr/FFT; let best=0, bestI=0;
+  for (let i=Math.ceil(55/bw); i<Math.min(mag.length, 4200/bw); i++){
+    const f = i*bw, m = mag[i]; if (m<=0) continue;
+    const midi = 69 + 12*Math.log2(f/440); const pc = ((Math.round(midi)%12)+12)%12; ch[pc] += m*m;
+    if (f>80 && f<2000 && m>best){ best=m; bestI=i; }
+  }
+  let cmax = 1e-9; for (let k=0;k<12;k++) cmax = Math.max(cmax, ch[k]);
+  for (let k=0;k<12;k++) F.chroma[k] = lerp(F.chroma[k], ch[k]/cmax, 0.35);
+  let pk=0; for (let k=1;k<12;k++) if (F.chroma[k]>F.chroma[pk]) pk=k; F.pc = pk;
+  // dominant pitch + octave estimate (parabolic interpolation)
+  if (bestI>1 && bestI<mag.length-1){
+    const a=mag[bestI-1], b=mag[bestI], c=mag[bestI+1]; const p = 0.5*(a-c)/(a-2*b+c||1e-9);
+    F.pitch = (bestI+p)*bw; const midi = 69+12*Math.log2(F.pitch/440); F.octave = lerp(F.octave, Math.floor(midi/12)-1, 0.2);
+  }
+  // flux statistics + onset
+  F.flux = flux;
+  fluxHist[fluxIdx] = flux; fluxTimes[fluxIdx] = t; fluxIdx = (fluxIdx+1)%FLUX_N;
+  fluxMean = lerp(fluxMean, flux, 0.05); fluxVar = lerp(fluxVar, (flux-fluxMean)*(flux-fluxMean), 0.05);
+  F.onset = flux > fluxMean + 1.6*Math.sqrt(fluxVar) && flux > 0.02 && t-lastOnsetTime > 0.09;
+  if (F.onset) lastOnsetTime = t;
+}
+
+// tempo via autocorrelation of 6s flux history
+function estimateTempo(t){
+  const n = FLUX_N, arr = new Float32Array(n); let mean=0;
+  for (let i=0;i<n;i++){ arr[i] = fluxHist[(fluxIdx+i)%n]; mean+=arr[i]; } mean/=n;
+  for (let i=0;i<n;i++) arr[i]-=mean;
+  const span = fluxTimes[(fluxIdx+n-1)%n] - fluxTimes[fluxIdx]; if (span < 3) return;
+  const fps = (n-1)/span; let best=-1, bestLag=0, e0=0;
+  for (let i=0;i<n;i++) e0+=arr[i]*arr[i]; if (e0<=1e-9) return;
+  const minLag = Math.floor(fps*60/180), maxLag = Math.ceil(fps*60/60);
+  for (let lag=minLag; lag<=maxLag && lag<n-1; lag++){
+    let s=0; for (let i=0;i+lag<n;i++) s+=arr[i]*arr[i+lag];
+    const bpm = 60*fps/lag; const w = Math.exp(-Math.pow(Math.log2(bpm/115),2)*1.2); // gentle prior
+    s *= w; if (s>best){ best=s; bestLag=lag; }
+  }
+  if (bestLag){ const p = bestLag/fps; tempoConf = best/e0; if (tempoConf > 0.05) beatPeriod = lerp(beatPeriod, p, Math.abs(p-beatPeriod)/beatPeriod > 0.15 ? 0.5 : 0.2); }
+}
+
+// ---------------------------------------------------------------- residents
+const ROLES = [
+  { name:'baker',        band:'sub',  verb:'lifting dough', color:'#f2c48a' },
+  { name:'window-washer',band:'high', verb:'wiping glass',  color:'#9fd3e8' },
+  { name:'bell-ringer',  band:'mid',  verb:'pulling rope',  color:'#e8a0a0' },
+  { name:'tailor',       band:'mid',  verb:'snapping thread', color:'#c9b0e8' },
+  { name:'coalman',      band:'bass', verb:'swinging a sack', color:'#b8a890' },
+  { name:'lamplighter',  band:'high', verb:'reaching up',   color:'#f0e08a' },
+  { name:'fiddler',      band:'mid',  verb:'drawing a bow', color:'#e8c0a0' },
+  { name:'cellar-cooper',band:'bass', verb:'hammering hoops', color:'#a89070' },
+  { name:'postwoman',    band:'mid',  verb:'mid-stride',    color:'#a0e0b0' },
+  { name:'child',        band:'high', verb:'jumping',       color:'#f8d0e0' },
+  { name:'night-porter', band:'sub',  verb:'turning a key', color:'#9098c8' },
+  { name:'singer',       band:'mid',  verb:'holding a note',color:'#ffd8a8' },
+];
+const residents = ROLES.map((r,i) => ({ ...r, a: i/ROLES.length, pc: (i*7)%12, alt: 0, pose: 0, frozenPose: 0, trail: [], walked: {}, id:i, act:0 }));
+const walker = { a:0, pc:0, sink:0, fallen:0 };
+
+// ---------------------------------------------------------------- per-frame logic
+function step(dt, t){
+  const live = playing && ac;
+  if (live) analyse(t);
+  else { F.rms *= 0.95; F.onset = false; }
+  if (live && t - lastTempoCalc > 0.5){ estimateTempo(t); lastTempoCalc = t; }
+  const barLen = 4*beatPeriod;
+  // beat prediction & confirmation
+  const bi = Math.floor((t - beatPhase0)/beatPeriod);
+  const phase = ((t - beatPhase0)/beatPeriod) - bi;
+  if (live && F.onset){ // phase-lock: nudge beat grid toward onsets near a predicted beat
+    const err = (phase>0.5? phase-1 : phase)*beatPeriod;
+    if (Math.abs(err) < 0.12) { beatPhase0 += err*0.25; strobeConfirmed = true; }
+  }
+  if (bi !== lastBeatIdx){ lastBeatIdx = bi; strobeConfirmed = false; beatTime = t; }
+  if (live && t-beatTime < 0.1 && F.onset) strobeConfirmed = true;
+  const silent = F.rms < 0.012;
+  strobe = (live && strobeConfirmed && !silent) ? Math.exp(-phase*12) : strobe*0.85;
+  // turntable: one revolution per bar
+  if (live) angle += dt * TAU/barLen * (listening>0.5?0.05:1);
+  const barPhase = ((angle/TAU)%1+1)%1;
+  // stereo tilt
+  tilt = lerp(tilt, F.balance*0.6, 0.05);
+  maxRmsSeen = Math.max(maxRmsSeen*0.9995, F.rms);
+  // rests → windows; long silence → listening posture
+  if (live && silent){ if (quietSince<0) quietSince = t; } else quietSince = -1;
+  const qd = quietSince<0 ? 0 : t-quietSince;
+  windowsLit = lerp(windowsLit, qd>0.3?1:0, 0.08);
+  listening = lerp(listening, qd>barLen?1:0, 0.05);
+  // bar boundary → chroma blocks / similarity
+  const barNum = Math.floor(t/barLen);
+  if (live && !silent) for (let k=0;k<12;k++) barChroma[k] += F.chroma[k]*F.rms;
+  if (live && barNum !== lastBarNum){
+    if (lastBarNum >= 0){
+      let n=0; for (let k=0;k<12;k++) n+=barChroma[k]*barChroma[k]; n=Math.sqrt(n)||1;
+      barBlocks.push(Array.from(barChroma, v=>v/n)); if (barBlocks.length>4) barBlocks.shift();
+      if (barBlocks.length===4){
+        const blk = [].concat(...barBlocks);
+        let best = 0; for (let h=0; h<blockHistory.length-2; h++) best = Math.max(best, cosine(blk, blockHistory[h]));
+        curSimilarity = best; blockHistory.push(blk); if (blockHistory.length>200) blockHistory.shift();
+      }
+    }
+    barChroma.fill(0); lastBarNum = barNum;
+  }
+  // final chorus detection: late in track + repeated material + loud
+  const dur = buffer ? buffer.duration : 1;
+  loudHist.push(F.rms); if (loudHist.length>600) loudHist.shift();
+  const avgLoud = loudHist.reduce((a,b)=>a+b,0)/loudHist.length;
+  const isFinal = live && t > dur*0.62 && curSimilarity > 0.82 && F.rms > avgLoud*0.9;
+  finalChorus = lerp(finalChorus, isFinal?1:0, 0.03);
+  // onsets stamp footprints into the groove heightmap
+  if (live && F.onset){
+    const ai = Math.floor(barPhase*GA) % GA, pc = F.pc;
+    const deepen = 1 + 4*Math.max(0, curSimilarity-0.6) + playCount*0.6;
+    const amt = 0.012 * deepen * clamp(F.flux*4, 0.3, 2);
+    for (let da=-4; da<=4; da++){
+      const a = (ai+da+GA)%GA, w = Math.exp(-da*da/6);
+      groove[a*GP+pc] = Math.min(12, groove[a*GP+pc] + amt*w);
+    }
+    footprints.push({ a: barPhase, pc, life: 1, hue: centroidHue() });
+    if (footprints.length > 400) footprints.shift();
+    // the resident whose band dominates catches the beat
+    const bands = {sub:F.sub, bass:F.bass, mid:F.mid, high:F.high*3};
+    let topB='mid', tv=0; for (const k in bands) if (bands[k]>tv){tv=bands[k]; topB=k;}
+    const cands = residents.filter(r=>r.band===topB); const r = cands[(Math.random()*cands.length)|0];
+    if (r){ r.pc = pc; r.act = 1; }
+  }
+  for (const fp of footprints) fp.life -= dt*0.12;
+  while (footprints.length && footprints[0].life<=0) footprints.shift();
+  // residents walk: they follow the deepest nearby groove (habit) else wander toward their pc
+  for (const r of residents){
+    r.act *= 0.96;
+    const speed = listening>0.5 ? 0 : (0.02 + r.act*0.15) * dt * TAU/barLen;
+    r.a = (r.a + speed/TAU + 1) % 1;
+    const ai = Math.floor(r.a*GA)%GA; let bestPc = r.pc, bd = groove[ai*GP+r.pc];
+    for (const d of [-1,1]){ const p=(r.pc+d+12)%12; if (groove[ai*GP+p] > bd*1.3+0.05){ bd=groove[ai*GP+p]; bestPc=p; } }
+    r.pc = bestPc;
+    const targetAlt = r.band==='sub'||r.band==='bass' ? -1 : clamp((F.octave-3)/3,0,1);
+    r.alt = lerp(r.alt, targetAlt + (r.band==='high'?0.4:0), 0.03);
+    if (strobe > 0.6) r.frozenPose = r.act + Math.random()*0.3;
+    r.pose = lerp(r.pose, r.frozenPose, 0.3);
+    // log who walks where together
+    if (live && !silent){ const key = r.pc; r.walked[key] = (r.walked[key]||0) + dt; }
+  }
+  // the walker climbs the melody; in a canyon it falls instead
+  walker.a = barPhase; walker.pc = lerp(walker.pc, F.pc, 0.15);
+  const wai = Math.floor(walker.a*GA)%GA, wd = groove[wai*GP+Math.round(walker.pc)%12];
+  walker.sink = lerp(walker.sink, wd, 0.1);
+  walker.fallen = lerp(walker.fallen, (wd > 3.5 && playCount >= 4) ? 1 : 0, 0.05);
+  // co-active bands every 10s → liner note
+  if (live && t - lastCoLog > 10){
+    lastCoLog = t;
+    const thr = 0.25*Math.max(F.sub,F.bass,F.mid,F.high*3,1e-6);
+    const act = []; if (F.sub>thr) act.push('sub'); if (F.bass>thr) act.push('bass'); if (F.mid>thr) act.push('mid'); if (F.high*3>thr) act.push('high');
+    const names = residents.filter(r=>act.includes(r.band) && r.act>0.05).map(r=>r.name);
+    coLog.push({ t, act, names, sim: curSimilarity, quiet: silent });
+    for (let i=0;i<names.length;i++) for (let j=i+1;j<names.length;j++){ const k = names[i]+' & '+names[j]; coCounts[k]=(coCounts[k]||0)+1; }
+  }
+  // slowly erode groove so non-repeated paths fade (wind), habits remain
+  if (live) for (let i=0;i<groove.length;i+=7) groove[i] *= 0.99995;
+  if (live && Math.random()<0.002) saveGroove();
+  return { barPhase, phase };
+}
+function cosine(a,b){ let d=0,na=0,nb=0; for (let i=0;i<a.length;i++){ d+=a[i]*b[i]; na+=a[i]*a[i]; nb+=b[i]*b[i]; } return d/(Math.sqrt(na*nb)||1); }
+function centroidHue(){ return clamp(40 + (F.centroid-500)/3500*160, 20, 220); }
+
+function songEnded(){
+  playCount++; saveGroove(); writeLiner();
+}
+function writeLiner(){
+  const pairs = Object.entries(coCounts).sort((a,b)=>b[1]-a[1]).slice(0,6);
+  let deepest=0, dA=0, dP=0; for (let a=0;a<GA;a++) for (let p=0;p<GP;p++){ const v=groove[a*GP+p]; if (v>deepest){deepest=v;dA=a;dP=p;} }
+  const PCN = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+  let s = 'LINER NOTE\n' + (songName||'untitled') + '\nplay no. ' + playCount + '  ·  ~' + Math.round(60/beatPeriod) + ' bpm\n\n';
+  s += 'Who walked together:\n';
+  if (!pairs.length) s += '  (everyone kept to themselves)\n';
+  for (const [k,v] of pairs) s += '  ' + k + ' — ' + (v*10) + 's side by side\n';
+  s += '\nDeepest street: ' + PCN[dP] + ' Street, ' + Math.round(dA) + '° round the ring, worn ' + deepest.toFixed(2) + ' deep.\n';
+  if (deepest > 3.5 && playCount>=4) s += 'It is a canyon now. The walker fell in.\n';
+  else if (deepest > 1.5) s += 'A trench is forming where the hook keeps returning.\n';
+  else s += 'The ground is still mostly soft.\n';
+  const quiet = coLog.filter(c=>c.quiet).length;
+  if (quiet) s += '\nThe windows were lit ' + quiet + ' time(s) when the music rested.\n';
+  const loudest = residents.slice().sort((a,b)=>sumW(b)-sumW(a))[0];
+  s += '\nMost-travelled: the ' + loudest.name + ', ' + loudest.verb + '.\n';
+  $('liner').textContent = s; $('liner').classList.add('show');
+}
+function sumW(r){ let s=0; for (const k in r.walked) s+=r.walked[k]; return s; }
+$('linerBtn').onclick = () => { const L=$('liner'); if (L.classList.contains('show')) L.classList.remove('show'); else writeLiner(); };
+
+// ---------------------------------------------------------------- rendering
+const PCN = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+function render(st){
+  const cx = W/2, cy = H*0.52, R = Math.min(W, H*1.6)*0.36;
+  const squash = 0.42 + tilt*0.05, tiltX = tilt*R*0.12;
+  g.fillStyle = '#06060a'; g.fillRect(0,0,W,H);
+  // night sky glow
+  const hue = centroidHue();
+  const sky = g.createRadialGradient(cx, cy, R*0.2, cx, cy, Math.max(W,H));
+  sky.addColorStop(0, `hsla(${hue},40%,${8+windowsLit*4}%,1)`); sky.addColorStop(1, '#030305');
+  g.fillStyle = sky; g.fillRect(0,0,W,H);
+  const P = (a, r, z=0) => { const th = a*TAU + angle; return [cx + Math.cos(th)*r + tiltX*Math.sin(th), cy + Math.sin(th)*r*squash - z + tilt*Math.cos(th)*r*0.1]; };
+  // turntable plinth
+  g.save();
+  g.fillStyle = '#0d0b09'; g.beginPath(); g.ellipse(cx, cy+18, R*1.12, R*1.12*squash, tilt*0.1, 0, TAU); g.fill();
+  g.fillStyle = '#16130f'; g.beginPath(); g.ellipse(cx, cy, R*1.08, R*1.08*squash, tilt*0.1, 0, TAU); g.fill();
+  g.restore();
+  const ringR = p => R*(0.22 + 0.76*(p/11)); // pitch class → ring radius
+  const fc = finalChorus, light = Math.max(strobe, fc*strobe*1.4, 0);
+  // groove heightmap: draw each street cell
+  const step = 3;
+  for (let p=0;p<GP;p++){
+    const r0 = ringR(p)-R*0.03, r1 = ringR(p)+R*0.03;
+    for (let a=0;a<GA;a+=step){
+      let d=0; for (let k=0;k<step;k++) d=Math.max(d, groove[(a+k)*GP+p]);
+      if (d<0.02 && light<0.05) continue;
+      const a0=a/GA, a1=(a+step)/GA;
+      const [x0,y0]=P(a0,r0), [x1,y1]=P(a1,r0), [x2,y2]=P(a1,r1), [x3,y3]=P(a0,r1);
+      const depth = clamp(d/4,0,1.5);
+      const sh = 6*depth;
+      // trench: dark floor shifted down, lit rim when strobe hits
+      g.fillStyle = `rgba(0,0,0,${0.25+0.5*Math.min(1,depth)})`;
+      g.beginPath(); g.moveTo(x0,y0+sh); g.lineTo(x1,y1+sh); g.lineTo(x2,y2+sh); g.lineTo(x3,y3+sh); g.fill();
+      const rim = light*(0.15+depth) + fc*depth*0.4;
+      if (rim>0.02){ g.strokeStyle = `hsla(${hue+depth*30},70%,${55+depth*20}%,${Math.min(1,rim)})`; g.lineWidth = 0.6+depth*1.5; g.beginPath(); g.moveTo(x0,y0); g.lineTo(x1,y1); g.stroke(); }
+    }
+  }
+  // ring street labels faint
+  g.font = '10px Georgia'; g.fillStyle = 'rgba(220,200,160,0.25)';
+  for (let p=0;p<GP;p++){ const [x,y]=P(-angle/TAU+0.75, ringR(p)); g.fillText(PCN[p], x-6, y+3); }
+  // footprints: the only light between flashes
+  g.globalCompositeOperation = 'lighter';
+  for (const fp of footprints){
+    const [x,y] = P(fp.a, ringR(fp.pc));
+    const a = fp.life*0.8;
+    const gr = g.createRadialGradient(x,y,0,x,y,9); gr.addColorStop(0, `hsla(${fp.hue},90%,70%,${a})`); gr.addColorStop(1,'hsla(0,0%,0%,0)');
+    g.fillStyle = gr; g.fillRect(x-9,y-9,18,18);
+  }
+  g.globalCompositeOperation = 'source-over';
+  // buildings: ring of houses at outer edge with windows & basements; sort by depth
+  const houses = [];
+  for (let i=0;i<24;i++) houses.push({a:i/24, r:R*1.0, h: 26+((i*37)%5)*9});
+  for (const r of residents) houses.push({res:r});
+  houses.push({walker:true});
+  const depthOf = o => { const a = o.res ? o.res.a : o.walker ? walker.a : o.a; return Math.sin(a*TAU+angle); };
+  houses.sort((x,y)=>depthOf(x)-depthOf(y));
+  const lampL = clamp(F.lamp*30, 0, 1);
+  for (const o of houses){
+    if (o.res) drawResident(o.res, P, ringR, light);
+    else if (o.walker) drawWalker(P, ringR, light);
+    else drawHouse(o, P, hue, lampL, light);
+  }
+  // full-town strobe wash
+  if (light>0.01){ g.fillStyle = `rgba(255,248,230,${light*0.12*(1+fc*1.5)})`; g.fillRect(0,0,W,H); }
+  // listening posture caption
+  if (listening>0.05){ g.fillStyle = `rgba(230,215,180,${listening*0.6})`; g.font='italic 18px Georgia'; g.textAlign='center'; g.fillText('the town is listening', cx, cy - R*squash - 70); g.textAlign='left'; }
+  if (fc>0.1){ g.fillStyle = `rgba(255,220,160,${fc*0.5})`; g.font='italic 15px Georgia'; g.textAlign='center'; g.fillText('final chorus — the trenches the hook has carved', cx, cy + R*squash + 60); g.textAlign='left'; }
+  // spindle
+  const [sx,sy] = [cx, cy]; g.fillStyle='#3a3226'; g.beginPath(); g.ellipse(sx,sy,6,3,0,0,TAU); g.fill();
+  hud(st);
+}
+function drawHouse(o, P, hue, lampL, light){
+  const [x,y] = P(o.a, o.r); const front = Math.sin(o.a*TAU+angle); const s = 0.75 + 0.25*front;
+  const w = 16*s, h = o.h*s;
+  // basement lamp (bass 40-200Hz)
+  g.fillStyle = `hsla(${hue-20},80%,${20+lampL*45}%,${0.25+lampL*0.7})`; g.fillRect(x-w/2+2, y+2, w-4, 5*s);
+  g.fillStyle = light>0.3 ? `rgba(${120+light*120},${110+light*110},${100+light*100},1)` : '#1b1813';
+  g.fillRect(x-w/2, y-h, w, h);
+  g.beginPath(); g.moveTo(x-w/2-2,y-h); g.lineTo(x,y-h-8*s); g.lineTo(x+w/2+2,y-h); g.fill();
+  // windows: lit in rests, private scenes
+  const floors = Math.floor(h/11);
+  for (let f=0; f<floors; f++){
+    const wy = y - 8 - f*11*s; const seed = (o.a*997+f*13)%1;
+    const lit = windowsLit*(seed>0.25?1:0.3);
+    g.fillStyle = lit>0.05 ? `hsla(42,90%,${40+lit*25}%,${0.2+lit*0.8})` : 'rgba(30,26,20,1)';
+    g.fillRect(x-w/2+3, wy-5*s, 4*s, 5*s); g.fillRect(x+w/2-3-4*s, wy-5*s, 4*s, 5*s);
+    if (lit>0.5 && seed>0.6){ // tiny private scene silhouette
+      g.fillStyle = 'rgba(20,12,6,0.9)'; g.fillRect(x-w/2+4, wy-3*s, 1.5*s, 3*s);
+      if (seed>0.8) g.fillRect(x+w/2-2-4*s, wy-4*s, 2*s, 1*s);
+    }
+  }
+}
+function drawResident(r, P, ringR, light){
+  const z = r.alt>0 ? r.alt*55 : r.alt*-1*-8;   // balconies above, basements below street level
+  const [x,y] = P(r.a, ringR(r.pc), z);
+  const front = Math.sin(r.a*TAU+angle); const s = 0.8+0.3*front;
+  const vis = 0.15 + light*0.85 + windowsLit*0.2;
+  g.globalAlpha = clamp(vis, 0, 1);
+  g.strokeStyle = r.color; g.lineWidth = 1.6*s; g.lineCap='round';
+  const pose = r.pose, lp = listening;
+  const headTilt = lp*0.35;
+  // body
+  g.beginPath(); g.moveTo(x, y-4*s); g.lineTo(x, y-14*s); g.stroke();
+  g.beginPath(); g.arc(x + headTilt*4, y-17*s, 3*s, 0, TAU); g.stroke();
+  // arms: raised by pose (frozen mid-action by strobe), cupped to ear when listening
+  const arm = -0.4 - pose*1.8;
+  g.beginPath(); g.moveTo(x, y-12*s); g.lineTo(x + Math.cos(arm)*7*s, y-12*s + Math.sin(arm)*7*s);
+  if (lp>0.5){ g.moveTo(x, y-12*s); g.lineTo(x+4*s, y-17*s); } else { g.moveTo(x,y-12*s); g.lineTo(x - Math.cos(arm*0.5)*6*s, y-12*s - Math.sin(arm*0.5)*6*s); }
+  g.stroke();
+  // legs
+  const st = Math.sin(r.a*400)*(1-lp)*3*s;
+  g.beginPath(); g.moveTo(x,y-4*s); g.lineTo(x-st, y+2*s); g.moveTo(x,y-4*s); g.lineTo(x+st, y+2*s); g.stroke();
+  if (light>0.5 && r.act>0.2){ g.fillStyle = r.color; g.font = `${9*s}px Georgia`; g.fillText(r.name, x+6, y-20*s); }
+  g.globalAlpha = 1;
+}
+function drawWalker(P, ringR, light){
+  const pc = walker.pc; const rr = ringR(pc);
+  const climb = clamp((F.octave-3)/3,0,1)*30*(1-walker.fallen);
+  const fall = walker.fallen*(30 + walker.sink*8) + walker.sink*3;
+  const [x,y] = P(walker.a, rr, climb - fall);
+  g.globalAlpha = 0.5 + light*0.5;
+  const gr = g.createRadialGradient(x,y-10,0,x,y-10,22); gr.addColorStop(0,'rgba(255,240,200,0.5)'); gr.addColorStop(1,'rgba(255,240,200,0)');
+  g.fillStyle = gr; g.fillRect(x-22,y-32,44,44);
+  g.strokeStyle = '#fff4dc'; g.lineWidth = 2;
+  const flail = walker.fallen;
+  g.beginPath(); g.moveTo(x,y-4); g.lineTo(x,y-15); g.stroke();
+  g.beginPath(); g.arc(x,y-18,3.2,0,TAU); g.stroke();
+  g.beginPath(); g.moveTo(x,y-12); g.lineTo(x-7, y-12-flail*8); g.moveTo(x,y-12); g.lineTo(x+7, y-12-flail*8); g.stroke();
+  g.beginPath(); g.moveTo(x,y-4); g.lineTo(x-3,y+3); g.moveTo(x,y-4); g.lineTo(x+3,y+3); g.stroke();
+  g.globalAlpha = 1;
+}
+function hud(st){
+  const t = buffer ? curTime() : 0;
+  $('hud').innerHTML = (songName? songName+'<br>' : '') +
+    `${Math.round(60/beatPeriod)} bpm · play ${playCount+1} · repeat ${(curSimilarity*100|0)}%<br>` +
+    `street ${PCN[F.pc]} · ${F.pitch? F.pitch.toFixed(0)+' Hz':''} · centroid ${F.centroid|0} Hz` +
+    (walker.fallen>0.5 ? '<br><i>the walker has fallen into the canyon</i>' : '');
+  if (buffer){ $('time').textContent = fmt(t)+' / '+fmt(buffer.duration); if (!seeking) $('seek').value = (t/buffer.duration*1000)|0; }
+}
+const fmt = s => Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
+
+// ---------------------------------------------------------------- UI
+let seeking = false;
+$('seek').addEventListener('input', () => { seeking = true; });
+$('seek').addEventListener('change', () => { seeking = false; if (buffer) seekTo($('seek').value/1000*buffer.duration); });
+$('playBtn').onclick = toggle;
+addEventListener('keydown', e => {
+  if (e.target.tagName==='INPUT' && e.target.type!=='range') return;
+  if (e.code==='Space'){ e.preventDefault(); toggle(); }
+  else if (e.key==='ArrowRight') seekTo(curTime()+5);
+  else if (e.key==='ArrowLeft') seekTo(curTime()-5);
+  else if (e.key==='d'||e.key==='D') startDemo();
+  else if (e.key==='o'||e.key==='O') $('file').click();
+  else if (e.key==='l'||e.key==='L') $('linerBtn').onclick();
+  else if (e.key==='r'||e.key==='R') $('resetBtn').onclick();
+  else if (e.key==='Home') seekTo(0);
+});
+let overlayHidden = false;
+function hideOverlay(){ if (overlayHidden) return; overlayHidden = true; $('overlay').style.opacity = 0; }
+setTimeout(hideOverlay, 7000);
+let msgT = 0, msg = '';
+function flashMsg(m){ msg = m; msgT = performance.now(); }
+addEventListener('beforeunload', saveGroove);
+
+function frame(now){
+  const t = (ac && buffer) ? curTime() : now/1000;
+  const dt = Math.min(0.05, (now - lastT)/1000 || 0.016); lastT = now;
+  const st = step(dt, t);
+  render(st);
+  const age = (performance.now()-msgT)/1000;
+  if (msg && age < 4){ g.globalAlpha = clamp(1-(age-3),0,1); g.fillStyle='#efe2c4'; g.font='italic 16px Georgia'; g.textAlign='center'; g.fillText(msg, W/2, 60); g.textAlign='left'; g.globalAlpha=1; }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

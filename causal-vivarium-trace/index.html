@@ -1,0 +1,588 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Causal Vivarium: The Field Guide That Admits Doubt</title>
+<style>
+  html,body{margin:0;height:100%;background:#05070a;color:#d8d2c0;font-family:Georgia,"Times New Roman",serif;overflow:hidden}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #overlay{position:fixed;left:0;right:0;top:34%;text-align:center;pointer-events:none;transition:opacity 2.5s ease}
+  #overlay h1{font-weight:normal;font-size:clamp(22px,3.4vw,46px);letter-spacing:.04em;margin:0 0 .4em;color:#efe6cc;text-shadow:0 0 24px rgba(255,220,150,.25)}
+  #overlay p{margin:0;font-style:italic;color:#a89f88;font-size:clamp(13px,1.3vw,17px)}
+  #bar{position:fixed;left:0;right:0;bottom:0;display:flex;gap:10px;align-items:center;padding:10px 16px;background:linear-gradient(transparent,rgba(0,0,0,.75));font-size:13px;z-index:3}
+  #bar button,#bar label{background:rgba(30,34,28,.8);color:#e6dcc0;border:1px solid #4b4a3a;border-radius:4px;padding:5px 11px;font-family:inherit;font-size:13px;cursor:pointer}
+  #bar button:hover,#bar label:hover{border-color:#b9a36a}
+  #seek{flex:1;accent-color:#c9a860}
+  #time{font-variant-numeric:tabular-nums;color:#a89f88;min-width:92px;text-align:right}
+  #ledger{position:fixed;right:14px;top:14px;width:min(470px,40vw);max-height:46vh;overflow:hidden;background:rgba(14,13,9,.78);border:1px solid #3d3826;border-radius:6px;padding:10px 12px;font-family:"Courier New",monospace;font-size:11.5px;line-height:1.5;z-index:2;box-shadow:0 0 30px rgba(0,0,0,.6)}
+  #ledger .hd{color:#c9a860;border-bottom:1px solid #3d3826;margin-bottom:4px;letter-spacing:.06em;white-space:pre}
+  #ledger .row{white-space:pre;overflow:hidden;color:#d8d0b4}
+  #ledger .row.disputed{color:#e7907a}
+  #ledger .row.open{color:#b9c2a8}
+  #sentence{position:fixed;left:50%;top:44px;transform:translateX(-50%);font-size:clamp(16px,2vw,26px);font-style:italic;color:#ffe9b8;text-shadow:0 0 18px rgba(255,200,120,.5);opacity:0;transition:opacity .6s;pointer-events:none;z-index:2;white-space:nowrap}
+  #help{position:fixed;left:14px;top:14px;font-size:11.5px;color:#7d7766;line-height:1.55;z-index:2;font-family:"Courier New",monospace}
+  #drop{position:fixed;inset:0;border:3px dashed #c9a860;display:none;z-index:5;background:rgba(10,10,5,.6);align-items:center;justify-content:center;font-size:28px;color:#efe6cc}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="overlay"><h1>Causal Vivarium</h1><p>The field guide that admits doubt. Drop a song or press Demo; press T to trace every sound back to its maker.</p></div>
+<div id="sentence"></div>
+<div id="ledger"><div class="hd">AGENT          ACTION   MATERIAL  RESIDUE  CERT</div><div id="rows"></div></div>
+<div id="help">SPACE play/pause &nbsp; T trace<br>&larr;/&rarr; seek 5s &nbsp; D demo &nbsp; O open<br>L ledger &nbsp; H hide help</div>
+<div id="drop">Release to release the creatures</div>
+<div id="bar">
+  <button id="demoBtn">Demo</button>
+  <label>Open file<input id="file" type="file" accept="audio/*,.flac,.mp3,.wav,.ogg,.m4a" hidden></label>
+  <button id="playBtn">Play</button>
+  <button id="traceBtn">Trace (T)</button>
+  <input id="seek" type="range" min="0" max="1000" value="0">
+  <span id="time">0:00 / 0:00</span>
+</div>
+<script>
+(() => {
+'use strict';
+// ---------------------------------------------------------------- canvas
+const cv = document.getElementById('cv'), g = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+function resize(){ DPR = Math.min(2, window.devicePixelRatio||1); W = innerWidth; H = innerHeight; cv.width = W*DPR; cv.height = H*DPR; g.setTransform(DPR,0,0,DPR,0,0); }
+addEventListener('resize', resize); resize();
+// strata (fractions of height)
+const STR = { canopy:[0.06,0.36], water:[0.36,0.62], soil:[0.62,0.93] };
+const strY = (s, f) => { const r = STR[s]; return H*(r[0] + (r[1]-r[0])*f); };
+
+// ---------------------------------------------------------------- audio
+let ac = null, buffer = null, src = null, gainN, analyser, anL, anR, splitter;
+let playing = false, startAt = 0, offset = 0, frozen = false, wasPlayingBeforeTrace = false;
+const FFT = 2048;
+let freq, freqL, freqR, timeD, prevMag;
+function ensureAudio(){
+  if (ac) return;
+  ac = new (window.AudioContext||window.webkitAudioContext)();
+  gainN = ac.createGain();
+  analyser = ac.createAnalyser(); analyser.fftSize = FFT; analyser.smoothingTimeConstant = 0;
+  splitter = ac.createChannelSplitter(2);
+  anL = ac.createAnalyser(); anR = ac.createAnalyser(); anL.fftSize = anR.fftSize = 1024; anL.smoothingTimeConstant = anR.smoothingTimeConstant = 0.3;
+  gainN.connect(analyser); analyser.connect(ac.destination);
+  const up = ac.createGain(); up.channelCount = 2; up.channelCountMode = 'explicit'; up.channelInterpretation = 'speakers'; gainN.connect(up); up.connect(splitter); splitter.connect(anL,0); splitter.connect(anR,1);
+  freq = new Float32Array(FFT/2); timeD = new Float32Array(FFT); prevMag = new Float32Array(FFT/2);
+  freqL = new Float32Array(512); freqR = new Float32Array(512);
+}
+function curTime(){ return playing ? Math.min(buffer.duration, ac.currentTime - startAt) : offset; }
+function play(){
+  if (!buffer) return; ensureAudio(); if (ac.state==='suspended') ac.resume();
+  if (playing) return;
+  if (offset >= buffer.duration - 0.05) offset = 0;
+  src = ac.createBufferSource(); src.buffer = buffer; src.connect(gainN);
+  const me = src;
+  src.onended = () => { if (src === me && playing && curTime() >= buffer.duration - 0.1) { playing = false; offset = buffer.duration; updBtn(); } };
+  src.start(0, offset); startAt = ac.currentTime - offset; playing = true; updBtn();
+}
+function pause(){ if (!playing) return; offset = curTime(); playing = false; try{ src.stop(); }catch(e){} src = null; updBtn(); }
+function seekTo(t){ const was = playing; pause(); offset = Math.max(0, Math.min(buffer ? buffer.duration : 0, t)); resetAnalysis(); if (was) play(); }
+function updBtn(){ document.getElementById('playBtn').textContent = playing ? 'Pause' : 'Play'; }
+
+async function loadArrayBuffer(ab, name){
+  ensureAudio();
+  try { const b = await ac.decodeAudioData(ab); setBuffer(b, name); }
+  catch(e){ flashSentence('That file would not decode: ' + (e && e.message || 'unknown format')); }
+}
+function setBuffer(b, name){ pause(); buffer = b; offset = 0; resetAnalysis(); resetWorld(); fadeOverlay(); play(); flashSentence('Specimen: ' + name, 2500); }
+
+// ---------------------------------------------------------------- demo synthesis (~60 s)
+async function buildDemo(){
+  ensureAudio();
+  const SR = 44100, DUR = 62;
+  const oc = new OfflineAudioContext(2, SR*DUR, SR);
+  const master = oc.createGain(); master.gain.value = 0.55; master.connect(oc.destination);
+  // simple feedback reverb-ish delay
+  const dl = oc.createDelay(1); dl.delayTime.value = 0.31; const fb = oc.createGain(); fb.gain.value = 0.28; const lp = oc.createBiquadFilter(); lp.frequency.value = 2500;
+  dl.connect(lp); lp.connect(fb); fb.connect(dl); lp.connect(master);
+  const bpm = 96, beat = 60/bpm, bar = beat*4;
+  const noiseBuf = oc.createBuffer(1, SR, SR); { const d = noiseBuf.getChannelData(0); for (let i=0;i<d.length;i++) d[i] = Math.random()*2-1; }
+  const mtof = m => 440*Math.pow(2,(m-69)/12);
+  const panner = p => { const pn = oc.createStereoPanner(); pn.pan.value = p; pn.connect(master); return pn; };
+  function tone(t, dur, f, type, vol, pan, att=0.01, rel=0.2, send=0){
+    const o = oc.createOscillator(); o.type = type; o.frequency.value = f;
+    const e = oc.createGain(); e.gain.setValueAtTime(0,t); e.gain.linearRampToValueAtTime(vol,t+att); e.gain.setValueAtTime(vol,t+Math.max(att,dur-rel)); e.gain.linearRampToValueAtTime(0,t+dur);
+    o.connect(e); e.connect(panner(pan)); if (send){ const s = oc.createGain(); s.gain.value = send; e.connect(s); s.connect(dl); }
+    o.start(t); o.stop(t+dur+0.05); return o;
+  }
+  function kick(t){ const o = oc.createOscillator(); o.frequency.setValueAtTime(140,t); o.frequency.exponentialRampToValueAtTime(42,t+0.12);
+    const e = oc.createGain(); e.gain.setValueAtTime(0.9,t); e.gain.exponentialRampToValueAtTime(0.001,t+0.28); o.connect(e); e.connect(panner(0)); o.start(t); o.stop(t+0.3); }
+  function noise(t, dur, fType, fFreq, vol, pan, decay){ const s = oc.createBufferSource(); s.buffer = noiseBuf; const f = oc.createBiquadFilter(); f.type = fType; f.frequency.value = fFreq; f.Q.value = 0.8;
+    const e = oc.createGain(); e.gain.setValueAtTime(vol,t); e.gain.exponentialRampToValueAtTime(0.001,t+decay); s.connect(f); f.connect(e); e.connect(panner(pan)); s.start(t, Math.random()*0.5); s.stop(t+dur); }
+  function snare(t){ noise(t,0.25,'bandpass',1800,0.5,0.1,0.18); tone(t,0.1,190,'triangle',0.25,0.1,0.002,0.08); }
+  function hat(t, open){ noise(t, open?0.4:0.08,'highpass',7500,open?0.22:0.16,-0.35,open?0.35:0.05); }
+  // harmony: Am F C G | Am F E(dissonant sus/b9) -> Am resolution
+  const prog = [[57,60,64],[53,57,60],[48,52,55],[55,59,62]];
+  const bassR = [45,41,48,43];
+  const motif = [[0,72,0.5],[0.5,76,0.5],[1,74,0.25],[1.25,72,0.25],[1.5,69,1],[2.5,71,0.5],[3,72,1]];
+  const SILENCE0 = 44, SILENCE1 = 47.2;
+  for (let b=0; b*bar < 58; b++){
+    const t0 = b*bar + 0.3;
+    if (t0 >= SILENCE0 - 0.2 && t0 < SILENCE1) continue;
+    const ci = b%4, section = Math.floor(b/4);
+    let chord = prog[ci], bass = bassR[ci];
+    // dissonance -> resolution: bar 15 cluster on E with b9 & tritone, bar 16 resolves to A major
+    if (b === 15){ chord = [52,53,58,59]; bass = 40; }
+    if (b === 16){ chord = [57,61,64]; bass = 45; }
+    // pads (sustained -> waders)
+    if (b >= 2) chord.forEach((m,i) => tone(t0, bar*0.98, mtof(m), 'sawtooth', 0.035, -0.4+i*0.4, 0.25, 0.6, 0.25));
+    // bass (soil waders + plucks)
+    for (let k=0;k<4;k++){ if (b<1 && k>0) break; tone(t0+k*beat, beat*(k%2?0.45:0.9), mtof(bass-12+(k===3?7:0)), 'triangle', 0.32, 0, 0.005, 0.12); }
+    // drums (from bar 4)
+    if (b >= 4 && b !== 15){
+      for (let k=0;k<4;k++){ if (k%2===0) kick(t0+k*beat); else snare(t0+k*beat); }
+      for (let k=0;k<8;k++) hat(t0+k*beat/2, k===7 && section%2===1);
+    }
+    // melody motif repeats & varies
+    if (b >= 4 && b%2===0 && b !== 14){
+      const tr = section >= 3 ? 5 : (section===2 ? 2 : 0);
+      motif.forEach(([on,m,d],i) => { let mm = m + tr; if (section>=2 && i===4) mm += 3; tone(t0+on*beat, d*beat*0.95, mtof(mm), section%2?'square':'triangle', 0.09, 0.45, 0.01, 0.08, 0.35); });
+    }
+    // glass bells, canopy
+    if (b >= 8 && b%4===3) for (let k=0;k<3;k++) tone(t0+k*beat*1.33, 1.2, mtof(chord[k%chord.length]+24), 'sine', 0.06, -0.6+k*0.6, 0.002, 1.1, 0.5);
+  }
+  // after silence: lone sustained notes + sparse hits
+  for (let k=0;k<4;k++) tone(SILENCE1 + k*1.6, 1.4, mtof([69,72,76,81][k]), 'sine', 0.12, 0.2, 0.02, 0.4, 0.4);
+  const rb = await oc.startRendering();
+  return rb;
+}
+
+// ---------------------------------------------------------------- features
+const F = { rms:0, db:-100, cent:0, flat:0, flux:0, bands:[0,0,0,0], bflux:[0,0,0,0], chroma:new Float32Array(12), pitch:0, pan:0 };
+const BAND_EDGES = [20,120,400,3000,16000]; // sub, bass, mid, high
+let fluxHist = [], rmsHist = [], quietMs = 0, sleeping = true;
+function resetAnalysis(){ fluxHist = []; rmsHist = []; pending = []; if (prevMag) prevMag.fill(0); }
+function median(a){ const s = a.slice().sort((x,y)=>x-y); const n = s.length; return n ? (n%2 ? s[(n-1)/2] : (s[n/2-1]+s[n/2])/2) : 0; }
+function analyse(dt){
+  analyser.getFloatFrequencyData(freq); analyser.getFloatTimeDomainData(timeD);
+  anL.getFloatFrequencyData(freqL); anR.getFloatFrequencyData(freqR);
+  const sr = ac.sampleRate, binHz = sr/FFT, N = FFT/2;
+  let ss = 0; for (let i=0;i<FFT;i++) ss += timeD[i]*timeD[i];
+  F.rms = Math.sqrt(ss/FFT); F.db = 20*Math.log10(F.rms+1e-9);
+  let num=0, den=0, flux=0, logSum=0, linSum=0, cnt=0;
+  const bands=[0,0,0,0], bfl=[0,0,0,0]; F.chroma.fill(0);
+  let peakI = 0, peakV = 0;
+  for (let i=1;i<N;i++){
+    const hz = i*binHz; const m = Math.pow(10, freq[i]/20);
+    const d = m - prevMag[i]; prevMag[i] = m;
+    if (hz < 20 || hz > 16000) continue;
+    const pos = d > 0 ? d : 0; flux += pos;
+    num += hz*m; den += m; logSum += Math.log(m+1e-12); linSum += m; cnt++;
+    let b = 3; for (let k=0;k<4;k++) if (hz < BAND_EDGES[k+1]) { b = k; break; }
+    bands[b] += m*m; bfl[b] += pos;
+    if (hz > 60 && hz < 5000){ const midi = 69 + 12*Math.log2(hz/440); const pc = ((Math.round(midi)%12)+12)%12; F.chroma[pc] += m*m;
+      if (hz > 70 && hz < 1500 && m > peakV){ peakV = m; peakI = i; } }
+  }
+  F.cent = den > 0 ? num/den : 0;
+  F.flat = cnt && linSum > 0 ? Math.exp(logSum/cnt) / (linSum/cnt) : 0;
+  F.flux = flux; F.bands = bands.map(v => Math.sqrt(v)); F.bflux = bfl;
+  const cmax = Math.max(...F.chroma) || 1; for (let i=0;i<12;i++) F.chroma[i] /= cmax;
+  // parabolic interpolation on peak for rough pitch
+  if (peakI > 1 && peakI < N-1){ const a = freq[peakI-1], b = freq[peakI], c = freq[peakI+1]; const p = 0.5*(a-c)/(a-2*b+c || 1); F.pitch = (peakI+p)*binHz; } else F.pitch = 0;
+  // stereo balance
+  let eL=0,eR=0; for (let i=2;i<512;i++){ eL += Math.pow(10,freqL[i]/10); eR += Math.pow(10,freqR[i]/10); }
+  F.pan = (eR - eL)/(eR + eL + 1e-12);
+  // sleep logic: -45 dB for 400ms
+  if (F.db < -45) quietMs += dt*1000; else { quietMs = 0; }
+  sleeping = quietMs > 400;
+  // adaptive threshold over ~1s
+  fluxHist.push(flux); if (fluxHist.length > 60) fluxHist.shift();
+  rmsHist.push(F.rms); if (rmsHist.length > 30) rmsHist.shift();
+  const med = median(fluxHist), mad = median(fluxHist.map(v => Math.abs(v-med)));
+  const thr = med + 1.5*mad + 1e-4;
+  F.thr = thr;
+  return fluxHist.length > 8 && flux > thr && flux > F.lastFlux && !F.refractory && F.db > -50;
+}
+F.lastFlux = 0; F.refractory = 0;
+
+// ---------------------------------------------------------------- species clustering (online k-means)
+const SPECIES = {
+  beetle:{ name:'Hammer-beetle', verb:['struck','hammered','tapped','knocked'], hue:30 },
+  wader: { name:'Rope-wader',    verb:['held','drew','sustained','sang'], hue:190 },
+  moth:  { name:'Scrape-moth',   verb:['scraped','hissed','brushed','rasped'], hue:290 }
+};
+const clusters = []; // {kind, c:[x,y], n, spread, creature}
+function featVec(cent, pitch){ return [Math.log2(Math.max(60,cent)/60)/8, pitch>0 ? (Math.log2(pitch/55)/6) : 0.5]; }
+function assignCluster(kind, vec){
+  let best = null, bd = 1e9, second = null, sd = 1e9;
+  for (const c of clusters){ if (c.kind !== kind) continue; const d = Math.hypot(c.c[0]-vec[0], c.c[1]-vec[1]); if (d < bd){ sd = bd; second = best; bd = d; best = c; } else if (d < sd){ sd = d; second = c; } }
+  let born = false;
+  if (!best || (bd > 0.13 && clusters.filter(c=>c.kind===kind).length < 5)){
+    best = { kind, c:vec.slice(), n:1, spread:0.05, id:clusters.length }; clusters.push(best); born = true; bd = 0;
+  } else {
+    best.n++; const lr = 1/Math.min(best.n, 30);
+    best.c[0] += (vec[0]-best.c[0])*lr; best.c[1] += (vec[1]-best.c[1])*lr;
+    best.spread += (bd - best.spread)*0.1;
+  }
+  const tight = 1/(1 + bd/(best.spread+0.02));
+  return { cl:best, born, dist:bd, tight, rival: second && sd < bd*1.6 + 0.04 ? second : null };
+}
+
+// ---------------------------------------------------------------- world
+let creatures = [], residues = [], events = [], witnesses = [], ghosts = [], pending = [];
+let lastEvent = null, songTimeOfLast = 0;
+const rnd = (a,b) => a + Math.random()*(b-a);
+function resetWorld(){ creatures = []; residues = []; events = []; clusters.length = 0; lastEvent = null; document.getElementById('rows').innerHTML = ''; initWitnesses(); }
+function initWitnesses(){ witnesses = []; for (let i=0;i<46;i++) witnesses.push({ x:rnd(0.05,0.95)*W, y:rnd(0.1,0.9)*H, vx:0, vy:0, look:rnd(0,6.28), seen:0, group:0, tx:null, ty:null, pull:0 }); }
+initWitnesses();
+
+function stratumFor(cent){ return cent < 400 ? 'soil' : (cent > 3000 ? 'canopy' : 'water'); }
+function homeFor(stratum, pan){ const x = W*(0.5 + pan*0.42) * 0.62 + W*0.06 + rnd(-40,40); return { x: Math.max(40, Math.min(W*0.62, x)), y: strY(stratum, rnd(0.45,0.8)) }; }
+
+function hatch(cl, stratum, pan){
+  const h = homeFor(stratum, pan);
+  const c = { id:creatures.length, kind:cl.kind, sp:SPECIES[cl.kind], cl, stratum, x:h.x, y:h.y, hx:h.x, hy:h.y,
+    hue: SPECIES[cl.kind].hue + (cl.id*37)%50 - 25, born:performance.now(), awake:0, strike:0, tension:0, wing:0, band: stratum==='soil'?1:(stratum==='canopy'?3:2),
+    label: SPECIES[cl.kind].name + (clusters.filter(k=>k.kind===cl.kind).length > 1 ? ' ' + 'IVXLC'.charAt(0) + toRoman(clusters.filter(k=>k.kind===cl.kind).indexOf(cl)+1) : ''), lastAct:0, count:0 };
+  c.label = SPECIES[cl.kind].name + ' ' + toRoman(clusters.filter(k=>k.kind===cl.kind).indexOf(cl)+1);
+  cl.creature = c; creatures.push(c); return c;
+}
+function toRoman(n){ return ['','I','II','III','IV','V','VI','VII','VIII'][n] || String(n); }
+
+function materialWord(cent, flat){
+  if (flat > 0.4) return 'air';
+  if (cent < 350) return 'skin';
+  if (cent < 1100) return 'wood';
+  if (cent < 3000) return flat > 0.2 ? 'metal' : 'wood';
+  return flat > 0.15 ? 'metal' : 'glass';
+}
+
+// onset -> pending observation of 150ms, then classify
+function onOnset(t){
+  const bf = F.bflux.slice(), tot = bf.reduce((a,b)=>a+b,0) || 1;
+  const shares = bf.map(v=>v/tot).sort((a,b)=>b-a);
+  pending.push({ t, age:0, peak:F.rms, cent:F.cent, flat:F.flat, pitch:F.pitch, pan:F.pan, margin: shares[0]-shares[1], rmsTrail:[F.rms], centAcc:F.cent, flatAcc:F.flat, n:1, db:F.db });
+}
+function stepPending(dt){
+  for (let i=pending.length-1;i>=0;i--){
+    const p = pending[i]; p.age += dt; p.rmsTrail.push(F.rms); p.centAcc += F.cent; p.flatAcc += F.flat; p.n++;
+    if (F.rms > p.peak) p.peak = F.rms;
+    if (p.age >= 0.15){ pending.splice(i,1); classify(p); }
+  }
+}
+function classify(p){
+  const cent = p.centAcc/p.n, flat = p.flatAcc/p.n;
+  const tail = p.rmsTrail.slice(-3).reduce((a,b)=>a+b,0)/3;
+  const ratio = tail/(p.peak+1e-9); // attack/decay: high = sustained
+  let kind = flat > 0.4 ? 'moth' : (ratio < 0.55 ? 'beetle' : 'wader');
+  const stratum = stratumFor(cent);
+  const vec = featVec(cent, p.pitch);
+  const a = assignCluster(kind, vec);
+  // alternative species: ambiguous decay ratio or flatness near threshold
+  let altKind = null;
+  if (kind !== 'moth' && Math.abs(ratio-0.55) < 0.1) altKind = kind==='beetle' ? 'wader' : 'beetle';
+  else if (Math.abs(flat-0.4) < 0.06) altKind = kind==='moth' ? 'beetle' : 'moth';
+  let creature = a.cl.creature || hatch(a.cl, stratum, p.pan);
+  let cert = Math.max(0, p.margin) * (0.45 + 0.55*a.tight);
+  if (altKind) cert *= 0.5;
+  let rival = null;
+  if (altKind){ rival = creatures.filter(c=>c.kind===altKind).sort((x,y)=>Math.abs(x.y-creature.y)-Math.abs(y.y-creature.y))[0] || null; }
+  else if (a.rival && a.rival.creature) rival = a.rival.creature;
+  const certClass = cert > 0.5 ? 'solid' : (cert >= 0.2 ? 'open' : 'disputed');
+  if (certClass !== 'disputed') rival = null;
+  // residue fade from RMS slope after onset (reverb proxy)
+  const tr = p.rmsTrail; const slope = (20*Math.log10(tr[tr.length-1]+1e-9) - 20*Math.log10(p.peak+1e-9))/p.age; // dB/s (negative)
+  const fade = Math.max(0.08, Math.min(1.5, -slope/60));
+  const res = kind==='beetle' ? 'dent' : (kind==='moth' ? 'soot' : 'drip');
+  const mat = materialWord(cent, flat);
+  const loud = Math.max(0, (p.db + 60)/60);
+  creature.awake = 1; creature.lastAct = performance.now(); creature.count++;
+  if (kind==='beetle') creature.strike = 1;
+  if (kind==='moth') creature.wing = 1;
+  if (kind==='wader'){ creature.tension = 1; creature.holdBand = creature.band; }
+  // spatial jitter: pan nudges home
+  creature.hx += ((W*0.06 + W*0.62*(0.5+p.pan*0.45)) - creature.hx)*0.15;
+  const ev = { t:p.t, creature, rival, kind, mat, res, cert, certClass, x:creature.x, y:creature.y + (kind==='beetle'?22:0), loud, born:performance.now(), seenBy:0, alive:1 };
+  events.push(ev); if (events.length > 40) events.shift();
+  residues.push({ type:res, x:ev.x + rnd(-14,14), y: kind==='beetle' ? strY(creature.stratum,0.92) : ev.y + rnd(-4,10), life:1, fade, size: 4 + loud*14, hue:creature.hue, mat });
+  if (residues.length > 260) residues.shift();
+  // witnesses gather: loudness / distance
+  let seen = 0;
+  witnesses.forEach((w,i) => {
+    const d = Math.hypot(w.x-ev.x, w.y-ev.y) + 40;
+    const pull = loud*400/d;
+    if (pull > 0.55){
+      seen++; w.seen = 1; w.pull = Math.min(1.5, pull);
+      if (rival && i%2){ w.tx = rival.x; w.ty = rival.y; w.group = 2; } else { w.tx = ev.x; w.ty = ev.y; w.group = rival ? 1 : 0; }
+      w.look = Math.atan2(w.ty-w.y, w.tx-w.x);
+    }
+  });
+  ev.seenBy = seen;
+  lastEvent = ev;
+  ledgerRow(ev);
+}
+
+// ---------------------------------------------------------------- ledger typing
+const rowsEl = document.getElementById('rows'); const typeQueue = [];
+function pad(s,n){ s = String(s); return s.length >= n ? s.slice(0,n) : s + ' '.repeat(n-s.length); }
+function ledgerRow(ev){
+  const mark = ev.certClass==='solid' ? '●' : (ev.certClass==='open' ? '○' : '?');
+  const verb = ev.creature.sp.verb[ev.creature.count % 4];
+  let txt = pad(ev.creature.label,15) + pad(verb,9) + pad(ev.mat,10) + pad(ev.res,9) + mark;
+  if (ev.certClass==='disputed') txt += ' disputed' + (ev.rival ? ' vs ' + ev.rival.label : '');
+  const div = document.createElement('div'); div.className = 'row ' + ev.certClass; rowsEl.prepend(div);
+  while (rowsEl.children.length > 22) rowsEl.lastChild.remove();
+  typeQueue.push({ div, txt, i:0 });
+  if (typeQueue.length > 6){ const q = typeQueue.shift(); q.div.textContent = q.txt; }
+}
+function stepTyping(){ for (const q of typeQueue){ q.i = Math.min(q.txt.length, q.i + 3); q.div.textContent = q.txt.slice(0,q.i); } while (typeQueue.length && typeQueue[0].i >= typeQueue[0].txt.length) typeQueue.shift(); }
+
+// ---------------------------------------------------------------- update
+function update(dt, now){
+  // creatures
+  for (const c of creatures){
+    c.awake = Math.max(sleeping ? 0 : 0.15, c.awake - dt*0.35);
+    if (sleeping) c.awake = Math.max(0, c.awake - dt*1.5);
+    c.strike = Math.max(0, c.strike - dt*6);
+    c.wing = Math.max(0, c.wing - dt*2.5);
+    if (c.kind === 'wader'){
+      // rope tension = sustain RMS of creature's band
+      const bandE = F.bands[c.band] || 0, ref = Math.max(...F.bands) + 1e-9;
+      const target = (now - c.lastAct < 4000 && !sleeping) ? Math.min(1, (bandE/ref) * Math.min(1,F.rms*8)) : 0;
+      c.tension += (target - c.tension)*Math.min(1, dt*10);
+    }
+    c.x += (c.hx - c.x)*dt*1.5 + Math.sin(now/900 + c.id)*0.15*c.awake;
+    c.y += (c.hy - c.y)*dt*1.5;
+  }
+  // residues fade
+  for (let i=residues.length-1;i>=0;i--){ const r = residues[i]; r.life -= dt*r.fade*0.12; if (r.life <= 0) residues.splice(i,1); }
+  // witnesses
+  for (const w of witnesses){
+    if (w.tx !== null && w.seen > 0.05){
+      const dx = w.tx - w.x, dy = w.ty - w.y, d = Math.hypot(dx,dy)+1;
+      const want = Math.max(28, 40 + 20*w.group);
+      const f = (d - want)/d * w.pull * 2.4;
+      w.vx += dx*f*dt; w.vy += dy*f*dt;
+      w.look += (Math.atan2(dy,dx) - w.look)*0.1;
+    } else {
+      w.vx += Math.sin(now/2000 + w.y*0.01)*6*dt; w.vy += Math.cos(now/2300 + w.x*0.01)*6*dt;
+    }
+    w.seen = Math.max(0, w.seen - dt*0.25);
+    if (w.seen < 0.05){ w.tx = null; w.group = 0; }
+    w.vx *= 0.94; w.vy *= 0.94; w.x += w.vx*dt*10; w.y += w.vy*dt*10;
+    w.x = Math.max(10, Math.min(W*0.64, w.x)); w.y = Math.max(H*0.07, Math.min(H*0.92, w.y));
+  }
+}
+
+// ---------------------------------------------------------------- draw
+function drawHabitat(now){
+  const bg = g.createLinearGradient(0,0,0,H);
+  bg.addColorStop(0,'#0b1418'); bg.addColorStop(0.36,'#0e1c1a'); bg.addColorStop(0.37,'#0a1824'); bg.addColorStop(0.62,'#08131d'); bg.addColorStop(0.63,'#17110b'); bg.addColorStop(1,'#0a0705');
+  g.fillStyle = bg; g.fillRect(0,0,W,H);
+  const gw = W*0.66;
+  // glass vessel
+  g.strokeStyle = 'rgba(190,210,200,0.18)'; g.lineWidth = 2; g.strokeRect(W*0.02, H*0.05, gw - W*0.02, H*0.89);
+  // canopy leaves
+  g.save(); g.globalAlpha = 0.5;
+  for (let i=0;i<26;i++){ const x = W*0.03 + (i*97)%(gw-W*0.04), y = H*0.07 + ((i*53)%100)/100*H*0.22; const s = 18 + (i*13)%20;
+    g.fillStyle = `hsla(${120+(i*7)%40},35%,${14+(i%4)*3}%,0.8)`; g.beginPath(); g.ellipse(x + Math.sin(now/3000+i)*3, y, s, s*0.4, (i%5)*0.6, 0, 6.28); g.fill(); }
+  g.restore();
+  // water surface shimmer
+  const wy = H*STR.water[0];
+  g.strokeStyle = 'rgba(140,190,220,0.25)'; g.lineWidth = 1.2; g.beginPath();
+  for (let x=W*0.02; x<gw; x+=6){ const y = wy + Math.sin(x*0.03 + now/700)*2*(1+F.bands[2]*20); x===W*0.02 ? g.moveTo(x,y) : g.lineTo(x,y); } g.stroke();
+  // soil grains
+  g.fillStyle = 'rgba(120,90,60,0.25)';
+  for (let i=0;i<160;i++){ const x = W*0.025 + (i*131.7)%(gw-W*0.04), y = H*STR.soil[0] + ((i*71.3)%100)/100*H*0.3; g.fillRect(x,y,2,2); }
+  g.fillStyle = 'rgba(70,50,30,0.5)'; g.fillRect(W*0.02, H*STR.soil[0]-2, gw-W*0.02, 3);
+  // strata labels
+  g.font = '11px Georgia'; g.fillStyle = 'rgba(200,190,160,0.35)';
+  g.fillText('CANOPY  > 3 kHz', W*0.03, H*0.07 - 6 + 14); g.fillText('WATER  400 Hz - 3 kHz', W*0.03, wy + 16); g.fillText('SOIL  < 400 Hz', W*0.03, H*STR.soil[0] + 16);
+}
+function drawResidue(){
+  for (const r of residues){
+    const a = Math.max(0, r.life);
+    if (r.type === 'dent'){ g.fillStyle = `rgba(15,8,4,${0.8*a})`; g.beginPath(); g.ellipse(r.x, r.y, r.size, r.size*0.35, 0, 0, 3.1416); g.fill();
+      g.strokeStyle = `hsla(${r.hue},50%,55%,${0.5*a})`; g.lineWidth = 1; g.beginPath(); g.ellipse(r.x, r.y, r.size, r.size*0.35, 0, 0, 3.1416); g.stroke(); }
+    else if (r.type === 'soot'){ const gr = g.createRadialGradient(r.x,r.y,0,r.x,r.y,r.size*2.2); gr.addColorStop(0,`rgba(40,36,40,${0.7*a})`); gr.addColorStop(1,'rgba(40,36,40,0)'); g.fillStyle = gr; g.beginPath(); g.arc(r.x,r.y,r.size*2.2,0,6.28); g.fill(); }
+    else { g.fillStyle = `hsla(${r.hue},70%,70%,${0.7*a})`; const dy = (1-a)*40; g.beginPath(); g.ellipse(r.x, r.y+dy, 2.5, 4.5, 0, 0, 6.28); g.fill();
+      g.strokeStyle = `hsla(${r.hue},70%,70%,${0.25*a})`; g.beginPath(); g.moveTo(r.x, r.y); g.lineTo(r.x, r.y+dy); g.stroke(); }
+  }
+}
+function drawCreature(c, now){
+  const a = c.awake, hue = c.hue, sleep = a < 0.2;
+  g.save(); g.translate(c.x, c.y);
+  const glow = g.createRadialGradient(0,0,0,0,0,50); glow.addColorStop(0,`hsla(${hue},80%,60%,${0.25*a})`); glow.addColorStop(1,'rgba(0,0,0,0)');
+  g.fillStyle = glow; g.beginPath(); g.arc(0,0,50,0,6.28); g.fill();
+  const body = `hsla(${hue},${30+50*a}%,${35+30*a}%,0.95)`;
+  if (sleep){ // curled
+    g.fillStyle = body; g.beginPath(); g.arc(0,0,9,0,6.28); g.fill();
+    g.strokeStyle = `hsla(${hue},40%,70%,0.4)`; g.beginPath(); g.arc(0,0,5,0.4,5.5); g.stroke();
+    g.fillStyle = 'rgba(220,210,180,0.45)'; g.font = 'italic 10px Georgia'; g.fillText('z', 10, -10 - Math.sin(now/600+c.id)*3);
+  } else if (c.kind === 'beetle'){
+    const lift = (1-c.strike)*-14*a; // raised hammer then strikes down
+    g.fillStyle = body; g.beginPath(); g.ellipse(0,0,14,9,0,0,6.28); g.fill();
+    g.strokeStyle = `hsla(${hue},40%,20%,0.8)`; g.beginPath(); g.moveTo(0,-9); g.lineTo(0,9); g.stroke();
+    for (let k=-1;k<=1;k++){ g.beginPath(); g.moveTo(k*6,6); g.lineTo(k*9,14); g.stroke(); }
+    // hammer arm
+    g.strokeStyle = `hsla(${hue},60%,75%,0.95)`; g.lineWidth = 2.5; g.beginPath(); g.moveTo(10,-2); g.lineTo(18, 14 + lift); g.stroke();
+    g.fillStyle = `hsla(${hue},60%,80%,1)`; g.fillRect(14, 12 + lift, 9, 5);
+    if (c.strike > 0.6){ g.strokeStyle = `rgba(255,230,180,${c.strike})`; g.lineWidth = 1.5; for (let k=0;k<6;k++){ const an = Math.PI + k*0.6 - 1.5; g.beginPath(); g.moveTo(18+Math.cos(an)*6, 20+Math.sin(an)*3); g.lineTo(18+Math.cos(an)*18, 20+Math.sin(an)*9); g.stroke(); } }
+  } else if (c.kind === 'wader'){
+    // stilts down, rope up to anchor
+    g.strokeStyle = body; g.lineWidth = 2;
+    g.beginPath(); g.moveTo(-4,6); g.lineTo(-8,30); g.moveTo(4,6); g.lineTo(8,30); g.stroke();
+    g.fillStyle = body; g.beginPath(); g.ellipse(0,0,10,13,0,0,6.28); g.fill();
+    const ax = 30, ay = -70; const sag = (1 - c.tension)*40; const vib = c.tension*Math.sin(now/18)*2;
+    g.strokeStyle = `hsla(${hue},80%,${50+30*c.tension}%,${0.4+0.6*c.tension})`; g.lineWidth = 1 + c.tension*2;
+    g.beginPath(); g.moveTo(6,-8); g.quadraticCurveTo(ax/2 + sag*0.6 + vib, (ay-8)/2 + sag, ax, ay); g.stroke();
+    g.fillStyle = 'rgba(200,190,160,0.6)'; g.fillRect(ax-3, ay-3, 6, 6);
+  } else { // moth
+    const flap = Math.sin(now/40)*c.wing*0.8 + 0.3;
+    g.fillStyle = `hsla(${hue},40%,${45+25*a}%,0.75)`;
+    for (const s of [-1,1]){ g.save(); g.scale(s,1); g.rotate(-flap); g.beginPath(); g.ellipse(12,-4,14,9,-0.4,0,6.28); g.fill(); g.restore(); }
+    g.fillStyle = body; g.beginPath(); g.ellipse(0,0,3,10,0,0,6.28); g.fill();
+    if (c.wing > 0.2){ g.fillStyle = `rgba(200,200,210,${0.4*c.wing})`; for (let k=0;k<8;k++) g.fillRect(rnd(-22,22), rnd(-14,14), 1.5, 1.5); }
+  }
+  g.fillStyle = `rgba(220,210,180,${0.35+0.5*a})`; g.font = '10px Georgia'; g.fillText(c.label, -24, 26 + (c.kind==='wader'?14:0));
+  g.restore();
+}
+function drawWitnesses(){
+  for (const w of witnesses){
+    const col = w.group===2 ? '255,140,120' : (w.group===1 ? '140,200,255' : '230,225,200');
+    g.fillStyle = `rgba(${col},${0.35 + 0.6*w.seen})`; g.beginPath(); g.arc(w.x, w.y, 2.4 + w.seen*1.5, 0, 6.28); g.fill();
+    // gaze
+    g.strokeStyle = `rgba(${col},${0.15 + 0.5*w.seen})`; g.lineWidth = 1; g.beginPath(); g.moveTo(w.x,w.y); g.lineTo(w.x+Math.cos(w.look)*8, w.y+Math.sin(w.look)*8); g.stroke();
+  }
+}
+function drawEvents(now){
+  for (const e of events){
+    const age = (now - e.born)/1000; if (age > 1.2) continue;
+    const r = 10 + age*90*e.loud; g.strokeStyle = e.certClass==='disputed' ? `rgba(240,140,120,${1-age/1.2})` : `rgba(255,230,170,${(1-age/1.2)*0.8})`;
+    g.lineWidth = 1.5; g.setLineDash(e.certClass==='open' ? [4,4] : (e.certClass==='disputed' ? [2,6] : [])); g.beginPath(); g.arc(e.x, e.y, r, 0, 6.28); g.stroke(); g.setLineDash([]);
+  }
+}
+function drawSpectrumStrip(){
+  // small right-side instrument panel: chroma + bands
+  const x0 = W*0.70, y0 = H*0.56, w = W*0.27, h = H*0.3;
+  g.fillStyle = 'rgba(14,13,9,0.6)'; g.fillRect(x0,y0,w,h); g.strokeStyle = '#3d3826'; g.strokeRect(x0,y0,w,h);
+  g.font = '10px Courier New'; g.fillStyle = '#8f8670';
+  g.fillText(`RMS ${F.db.toFixed(1)} dB   centroid ${F.cent|0} Hz   flat ${F.flat.toFixed(2)}`, x0+8, y0+14);
+  g.fillText(`pitch ${F.pitch? F.pitch.toFixed(0)+' Hz':'-'}   pan ${F.pan.toFixed(2)}   ${sleeping?'ASLEEP':'awake'}   species ${clusters.length}`, x0+8, y0+28);
+  const names = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+  const cw = (w-16)/12;
+  for (let i=0;i<12;i++){ const v = F.chroma[i]; g.fillStyle = `hsla(${i*30},60%,${30+40*v}%,0.9)`; g.fillRect(x0+8+i*cw, y0+h*0.62 - v*h*0.25, cw-2, v*h*0.25); g.fillStyle = '#6f6856'; g.fillText(names[i], x0+8+i*cw, y0+h*0.62+11); }
+  const bn = ['sub','bass','mid','high'], mx = Math.max(...F.bands, 1e-6);
+  for (let i=0;i<4;i++){ const v = F.bands[i]/mx; g.fillStyle = 'rgba(201,168,96,0.7)'; g.fillRect(x0+8, y0+h*0.72 + i*12, (w-60)*v, 8); g.fillStyle = '#6f6856'; g.fillText(bn[i], x0+w-46, y0+h*0.72 + i*12 + 8); }
+  // flux vs threshold
+  g.fillStyle = '#6f6856'; g.fillText('flux', x0+8, y0+42);
+  g.fillStyle = F.flux > (F.thr||0) ? '#e6c27a' : '#4b4a3a'; g.fillRect(x0+40, y0+35, Math.min(w-50, F.flux*400), 6);
+  g.fillStyle = '#d07a60'; g.fillRect(x0+40 + Math.min(w-51,(F.thr||0)*400), y0+33, 1.5, 10);
+}
+
+// ---------------------------------------------------------------- TRACE (signature)
+let traceData = null;
+function buildTrace(){
+  const now = performance.now();
+  const threads = [];
+  // creatures currently audible: recent events within ~0.6s, or waders with tension
+  const claimedBands = [0,0,0,0];
+  for (const c of creatures){
+    const recent = events.filter(e => e.creature===c && now - e.born < 900).pop();
+    const active = recent || (c.kind==='wader' && c.tension > 0.15);
+    if (!active) continue;
+    claimedBands[c.band] = 1; if (c.kind==='moth') claimedBands[3] = 1; if (c.kind==='beetle') claimedBands[0] = claimedBands[1] = 1;
+    const srcX = recent ? recent.x : c.x, srcY = recent ? recent.y : c.y - 60;
+    const wit = witnesses.filter(w => w.seen > 0.15 && Math.hypot(w.x-c.x, w.y-c.y) < 220).sort((a,b)=>a.x-b.x).slice(0,6);
+    threads.push({ c, sx: srcX, sy: srcY, wit, cert: recent ? recent.certClass : 'open' });
+  }
+  // unclaimed energy -> ghosts
+  const mx = Math.max(...F.bands) + 1e-9; const gh = [];
+  const bandY = [0.85,0.75,0.5,0.2];
+  for (let b=0;b<4;b++){ if (!claimedBands[b] && F.bands[b]/mx > 0.15 && F.db > -55) gh.push({ x: W*0.08 + Math.random()*W*0.5, y: H*bandY[b], r: 18 + 40*F.bands[b]/mx, b }); }
+  traceData = { threads, ghosts: gh, t: curTime() };
+  // sentence
+  if (lastEvent){
+    const e = lastEvent; const verb = e.creature.sp.verb[0];
+    const certW = e.certClass==='solid' ? 'certain' : (e.certClass==='open' ? 'probable' : 'disputed' + (e.rival ? ' with the ' + e.rival.label : ''));
+    flashSentence(`At ${fmt(e.t)} the ${e.creature.label} ${verb} ${e.mat}, seen by ${e.seenBy}, ${certW}.`, 1e9);
+  } else flashSentence('Nothing has yet been witnessed.', 1e9);
+}
+function drawTrace(now){
+  if (!traceData) return;
+  g.fillStyle = 'rgba(3,4,8,0.45)'; g.fillRect(0,0,W,H);
+  for (const th of traceData.threads){
+    const pts = [{x:th.sx, y:th.sy}, ...th.wit.map(w=>({x:w.x,y:w.y})), {x:th.c.x, y:th.c.y}];
+    g.save(); g.shadowColor = `hsla(${th.c.hue},90%,70%,1)`; g.shadowBlur = 16;
+    g.strokeStyle = `hsla(${th.c.hue},90%,75%,${0.7 + 0.25*Math.sin(now/200)})`; g.lineWidth = 2;
+    if (th.cert==='disputed') g.setLineDash([3,6]); else if (th.cert==='open') g.setLineDash([10,5]);
+    g.beginPath(); g.moveTo(pts[0].x, pts[0].y);
+    for (let i=1;i<pts.length;i++){ const p0 = pts[i-1], p1 = pts[i]; g.quadraticCurveTo((p0.x+p1.x)/2 + Math.sin(i+now/500)*10, (p0.y+p1.y)/2 - 20, p1.x, p1.y); }
+    g.stroke(); g.setLineDash([]);
+    for (const p of pts){ g.fillStyle = `hsla(${th.c.hue},90%,85%,0.9)`; g.beginPath(); g.arc(p.x,p.y,3,0,6.28); g.fill(); }
+    g.restore();
+  }
+  for (const gh of traceData.ghosts){
+    const gr = g.createRadialGradient(gh.x,gh.y,0,gh.x,gh.y,gh.r); gr.addColorStop(0,`rgba(220,225,240,${0.28+0.08*Math.sin(now/300+gh.b)})`); gr.addColorStop(1,'rgba(220,225,240,0)');
+    g.fillStyle = gr; g.beginPath(); g.arc(gh.x, gh.y, gh.r, 0, 6.28); g.fill();
+    g.fillStyle = 'rgba(220,225,240,0.5)'; g.font = 'italic 10px Georgia'; g.fillText('unclaimed', gh.x-22, gh.y+gh.r+10);
+  }
+  g.fillStyle = 'rgba(255,233,184,0.8)'; g.font = '12px Georgia'; g.fillText(`TRACE  |  time frozen at ${fmt(traceData.t)}  |  ${traceData.threads.length} claimed, ${traceData.ghosts.length} ghost${traceData.ghosts.length===1?'':'s'}  |  T to release`, W*0.03, H*0.035);
+}
+function toggleTrace(){
+  if (!frozen){ if (!buffer) return; frozen = true; wasPlayingBeforeTrace = playing; pause(); buildTrace(); }
+  else { frozen = false; traceData = null; hideSentence(); if (wasPlayingBeforeTrace) play(); }
+}
+
+// ---------------------------------------------------------------- UI helpers
+const sentEl = document.getElementById('sentence'); let sentTimer = 0;
+function flashSentence(s, ms=3000){ sentEl.textContent = s; sentEl.style.opacity = 1; clearTimeout(sentTimer); if (ms < 1e8) sentTimer = setTimeout(hideSentence, ms); }
+function hideSentence(){ sentEl.style.opacity = 0; }
+function fmt(t){ t = Math.max(0,t||0); return Math.floor(t/60) + ':' + String(Math.floor(t%60)).padStart(2,'0'); }
+let overlayFaded = false; function fadeOverlay(){ if (overlayFaded) return; overlayFaded = true; setTimeout(()=>{ document.getElementById('overlay').style.opacity = 0; }, 2500); }
+setTimeout(fadeOverlay, 6000);
+
+document.getElementById('demoBtn').onclick = startDemo;
+async function startDemo(){ ensureAudio(); if (ac.state==='suspended') await ac.resume(); flashSentence('Synthesizing a specimen...', 2000); const b = await buildDemo(); setBuffer(b, 'demo terrarium'); }
+document.getElementById('file').onchange = e => { const f = e.target.files[0]; if (f) f.arrayBuffer().then(ab => loadArrayBuffer(ab, f.name)); };
+document.getElementById('playBtn').onclick = () => { if (frozen) toggleTrace(); else if (playing) pause(); else if (buffer) play(); else startDemo(); };
+document.getElementById('traceBtn').onclick = toggleTrace;
+const seekEl = document.getElementById('seek'); let seeking = false;
+seekEl.addEventListener('input', () => { seeking = true; });
+seekEl.addEventListener('change', () => { if (buffer){ if (frozen) toggleTrace(); seekTo(seekEl.value/1000*buffer.duration); } seeking = false; });
+const dropEl = document.getElementById('drop');
+addEventListener('dragover', e => { e.preventDefault(); dropEl.style.display = 'flex'; });
+addEventListener('dragleave', e => { if (e.target === dropEl) dropEl.style.display = 'none'; });
+addEventListener('drop', e => { e.preventDefault(); dropEl.style.display = 'none'; const f = e.dataTransfer.files[0]; if (f) f.arrayBuffer().then(ab => loadArrayBuffer(ab, f.name)); });
+let showLedger = true, showHelp = true;
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' && e.target.type !== 'range') return;
+  const k = e.key.toLowerCase();
+  if (k === ' '){ e.preventDefault(); document.getElementById('playBtn').click(); }
+  else if (k === 't') toggleTrace();
+  else if (k === 'arrowright' && buffer){ if (frozen) toggleTrace(); seekTo(curTime()+5); }
+  else if (k === 'arrowleft' && buffer){ if (frozen) toggleTrace(); seekTo(curTime()-5); }
+  else if (k === 'd') startDemo();
+  else if (k === 'o') document.getElementById('file').click();
+  else if (k === 'l'){ showLedger = !showLedger; document.getElementById('ledger').style.display = showLedger ? '' : 'none'; }
+  else if (k === 'h'){ showHelp = !showHelp; document.getElementById('help').style.display = showHelp ? '' : 'none'; }
+});
+
+// ---------------------------------------------------------------- loop
+let last = performance.now();
+function frame(now){
+  const dt = Math.min(0.05, (now - last)/1000); last = now;
+  if (ac && playing && !frozen){
+    const on = analyse(dt);
+    if (on){ onOnset(curTime()); F.refractory = 0.06; fadeOverlay(); }
+    F.refractory = Math.max(0, F.refractory - dt); F.lastFlux = F.flux;
+    stepPending(dt);
+  } else if (!frozen){ F.rms *= 0.9; F.db = 20*Math.log10(F.rms+1e-9); quietMs += dt*1000; sleeping = quietMs > 400; }
+  if (!frozen) update(dt, now);
+  stepTyping();
+  drawHabitat(now); drawResidue(); drawEvents(now);
+  for (const c of creatures) drawCreature(c, now);
+  drawWitnesses(); drawSpectrumStrip();
+  if (frozen) drawTrace(now);
+  if (buffer){ const t = curTime(); document.getElementById('time').textContent = fmt(t) + ' / ' + fmt(buffer.duration); if (!seeking) seekEl.value = (t/buffer.duration*1000)|0; }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

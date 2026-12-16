@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Twelve Floors of a Single Line</title>
+<style>
+  html,body{margin:0;height:100%;background:#05060b;overflow:hidden;font-family:"Iowan Old Style","Palatino Linotype",Georgia,serif;color:#d9d3c4}
+  canvas{display:block;position:fixed;inset:0;width:100%;height:100%}
+  #overlay{position:fixed;left:0;right:0;top:18%;text-align:center;pointer-events:none;transition:opacity 2.4s ease;z-index:5}
+  #overlay h1{font-weight:400;letter-spacing:.18em;font-size:clamp(22px,3.4vw,46px);margin:0 0 .5em;color:#f2e6c8;text-shadow:0 0 30px rgba(255,200,120,.35)}
+  #overlay p{margin:0;font-style:italic;opacity:.75;font-size:clamp(13px,1.3vw,17px)}
+  #bar{position:fixed;left:0;right:0;bottom:0;display:flex;gap:10px;align-items:center;padding:10px 16px;background:linear-gradient(transparent,rgba(0,0,0,.7));z-index:6;font-size:13px}
+  button{background:rgba(255,240,210,.06);color:#e8dcc0;border:1px solid rgba(255,230,190,.22);border-radius:3px;padding:6px 12px;font:inherit;cursor:pointer}
+  button:hover{background:rgba(255,230,190,.15)}
+  #seek{flex:1;accent-color:#d8a85a}
+  #time{min-width:96px;text-align:right;font-variant-numeric:tabular-nums;opacity:.8}
+  #file{display:none}
+  #drop{position:fixed;inset:0;border:2px dashed rgba(255,220,160,.5);display:none;align-items:center;justify-content:center;font-size:22px;background:rgba(10,8,4,.6);z-index:10;pointer-events:none}
+  #keys{position:fixed;right:14px;top:10px;font-size:11px;opacity:.45;text-align:right;line-height:1.5;z-index:4;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="overlay"><h1>TWELVE FLOORS OF A SINGLE LINE</h1><p>Drop a song (or press Demo). Each floor is a pitch; click a floor to hear the last ten seconds from that apartment.</p></div>
+<div id="keys">space play/pause &middot; &larr;/&rarr; seek 5s &middot; D demo &middot; O open<br>1-9 0 - = replay floor C..B &middot; Esc stop replay &middot; H hud &middot; F fullscreen</div>
+<div id="drop">release to move the song into the building</div>
+<div id="bar">
+  <button id="bOpen">Open file</button>
+  <button id="bDemo">Demo</button>
+  <button id="bPlay">Play</button>
+  <input id="seek" type="range" min="0" max="1000" value="0">
+  <span id="time">0:00 / 0:00</span>
+  <input id="file" type="file" accept="audio/*,.flac,.mp3,.wav,.ogg,.m4a">
+</div>
+<script>
+'use strict';
+// ---------------------------------------------------------------- constants
+const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const FLOORS = 12;           // floor i == pitch class i (C on the ground)
+const SWEEP = 10;            // seconds the "now" line takes to cross the building
+const FFT = 4096;
+const LIVES = [
+  'C  - the night porter folds the same letter in thirds',
+  'C# - a cat counts the cars from the sill',
+  'D  - she dances alone, very carefully, so no one below hears',
+  'D# - waters a plant that gave up in June',
+  'E  - writes to someone who moved to the coast',
+  'F  - asleep with the radio still warm',
+  'F# - stirs a soup nobody else will eat',
+  'G  - plays the piano with the lid closed',
+  'G# - telescope at the window, looking at the other tower',
+  'A  - irons the shirt for tomorrow\'s interview',
+  'A# - an old man tunes between two stations',
+  'B  - a child under a blanket with a torch and a book'
+];
+
+// ---------------------------------------------------------------- DOM
+const cv = document.getElementById('cv'), g = cv.getContext('2d');
+const overlay = document.getElementById('overlay');
+const bPlay = document.getElementById('bPlay'), bOpen = document.getElementById('bOpen'), bDemo = document.getElementById('bDemo');
+const seek = document.getElementById('seek'), timeEl = document.getElementById('time'), fileIn = document.getElementById('file');
+const dropEl = document.getElementById('drop');
+let W = 0, H = 0, DPR = 1;
+function resize(){ DPR = Math.min(2, window.devicePixelRatio || 1); W = innerWidth; H = innerHeight; cv.width = W*DPR; cv.height = H*DPR; g.setTransform(DPR,0,0,DPR,0,0); layoutStars(); }
+addEventListener('resize', resize);
+
+// ---------------------------------------------------------------- audio graph
+let ctx = null, master, analyser, splitter, anL, anR, buffer = null, src = null;
+let playing = false, startAt = 0, pauseOffset = 0, trackName = '';
+let freqDb, mag, prevMag, timeBuf, tL, tR;
+function ensureCtx(){
+  if (ctx) { if (ctx.state === 'suspended') ctx.resume(); return; }
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  master = ctx.createGain(); master.gain.value = 0.9;
+  analyser = ctx.createAnalyser(); analyser.fftSize = FFT; analyser.smoothingTimeConstant = 0.55;
+  splitter = ctx.createChannelSplitter(2);
+  anL = ctx.createAnalyser(); anR = ctx.createAnalyser(); anL.fftSize = anR.fftSize = 1024;
+  master.connect(analyser); analyser.connect(ctx.destination);
+  master.connect(splitter); splitter.connect(anL, 0); splitter.connect(anR, 1);
+  freqDb = new Float32Array(analyser.frequencyBinCount);
+  mag = new Float32Array(analyser.frequencyBinCount); prevMag = new Float32Array(analyser.frequencyBinCount);
+  timeBuf = new Float32Array(FFT); tL = new Float32Array(1024); tR = new Float32Array(1024);
+}
+function duration(){ return buffer ? buffer.duration : 0; }
+function tNow(){ if (!ctx) return 0; return playing ? Math.min(duration(), ctx.currentTime - startAt) : pauseOffset; }
+function play(at){
+  if (!buffer) return; ensureCtx(); stopSrc();
+  const off = Math.max(0, Math.min(duration() - 0.01, at == null ? pauseOffset : at));
+  src = ctx.createBufferSource(); src.buffer = buffer; src.connect(master);
+  const me = src;
+  src.onended = () => { if (src === me && playing && tNow() >= duration() - 0.05) { playing = false; pauseOffset = 0; bPlay.textContent = 'Play'; } };
+  src.start(0, off); startAt = ctx.currentTime - off; playing = true; bPlay.textContent = 'Pause';
+  if (Math.abs(off - lastT) > 0.5) resetTracking();
+}
+function stopSrc(){ if (src) { try { src.onended = null; src.stop(); } catch(e) {} try { src.disconnect(); } catch(e) {} src = null; } }
+function pause(){ if (!playing) return; pauseOffset = tNow(); stopSrc(); playing = false; bPlay.textContent = 'Play'; }
+function toggle(){ if (replay) { cancelReplay(); return; } playing ? pause() : play(); }
+function seekTo(t){ t = Math.max(0, Math.min(duration(), t)); if (playing) play(t); else { pauseOffset = t; resetTracking(); } }
+
+async function loadArrayBuffer(ab, name){
+  ensureCtx();
+  try {
+    const buf = await ctx.decodeAudioData(ab);
+    setBuffer(buf, name);
+  } catch (e) { trackName = 'could not decode that file'; }
+}
+function setBuffer(buf, name){ cancelReplay(); pause(); buffer = buf; trackName = name; pauseOffset = 0; resetTracking(true); play(0); dismissOverlay(); }
+
+// ---------------------------------------------------------------- demo synthesis (rendered offline, ~60s)
+async function makeDemo(){
+  ensureCtx();
+  const sr = 44100, len = 61.5;
+  const oc = new OfflineAudioContext(2, Math.ceil(sr*len), sr);
+  const comp = oc.createDynamicsCompressor(); comp.threshold.value = -16; comp.ratio.value = 3;
+  const out = oc.createGain(); out.gain.value = 0.8; out.connect(comp); comp.connect(oc.destination);
+  const noise = oc.createBuffer(1, sr, sr); { const d = noise.getChannelData(0); for (let i=0;i<d.length;i++) d[i] = Math.random()*2-1; }
+  const BEAT = 0.6, BAR = 4*BEAT;
+  const mf = m => 440*Math.pow(2,(m-69)/12);
+  function voice(type, m, t, dur, gain, pan, opt){
+    opt = opt || {};
+    const o = oc.createOscillator(); o.type = type; o.frequency.value = mf(m); if (opt.detune) o.detune.value = opt.detune;
+    const gn = oc.createGain(); const a = opt.a || 0.01, r = opt.r || 0.08;
+    gn.gain.setValueAtTime(0, t); gn.gain.linearRampToValueAtTime(gain, t + a);
+    gn.gain.setValueAtTime(gain, Math.max(t + a, t + dur - r)); gn.gain.linearRampToValueAtTime(0, t + dur + 0.001);
+    let node = o;
+    if (opt.lp) { const f = oc.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = opt.lp; f.Q.value = 0.7; o.connect(f); node = f; }
+    if (opt.vib) { const l = oc.createOscillator(); l.frequency.value = 5.2; const lg = oc.createGain(); lg.gain.value = opt.vib; l.connect(lg); lg.connect(o.detune); l.start(t); l.stop(t+dur+0.05); }
+    if (opt.trem) { const l = oc.createOscillator(); l.frequency.value = opt.trem; const lg = oc.createGain(); lg.gain.value = gain*0.5; l.connect(lg); lg.connect(gn.gain); l.start(t); l.stop(t+dur+0.05); }
+    const p = oc.createStereoPanner(); p.pan.value = pan || 0;
+    node.connect(gn); gn.connect(p); p.connect(out); o.start(t); o.stop(t + dur + 0.05);
+  }
+  function kick(t){ const o = oc.createOscillator(); const gn = oc.createGain(); o.frequency.setValueAtTime(130,t); o.frequency.exponentialRampToValueAtTime(42,t+0.14);
+    gn.gain.setValueAtTime(0.9,t); gn.gain.exponentialRampToValueAtTime(0.001,t+0.32); o.connect(gn); gn.connect(out); o.start(t); o.stop(t+0.35); }
+  function noiseHit(t, dur, gain, type, f, pan){ const s = oc.createBufferSource(); s.buffer = noise; const fl = oc.createBiquadFilter(); fl.type = type; fl.frequency.value = f;
+    const gn = oc.createGain(); gn.gain.setValueAtTime(gain,t); gn.gain.exponentialRampToValueAtTime(0.001,t+dur); const p = oc.createStereoPanner(); p.pan.value = pan||0;
+    s.connect(fl); fl.connect(gn); gn.connect(p); p.connect(out); s.start(t, Math.random()*0.5); s.stop(t+dur+0.02); }
+  const snare = t => { noiseHit(t,0.18,0.35,'bandpass',1800,0.1); voice('triangle',50,t,0.08,0.18,0,{r:0.06}); };
+  const hat = (t,open) => noiseHit(t, open?0.25:0.05, 0.12, 'highpass', 7500, -0.3);
+  // progression Am F C G
+  const CH = [[57,60,64],[53,57,60],[55,60,64],[55,59,62]], ROOT = [45,41,48,43];
+  const M1 = [[0,1,76],[1,.5,74],[1.5,.5,72],[2,1,71],[3,1,72],[4,1.5,69],[5.5,.5,71],[6,1,72],[7,1,74]];
+  const M2 = [[0,1,76],[1,.5,77],[1.5,.5,76],[2,1,74],[3,1,72],[4,2,71],[6,1,67],[7,1,69]];
+  const M3 = [[0,1,76],[1,.5,74],[1.5,.5,72],[2,1,71],[3,1,81],[4,1.5,79],[5.5,.5,77],[6,2,76]];
+  const END = [[0,1,76],[1,.5,74],[1.5,.5,72],[2,1,71],[3,1,72],[4,4,69]];
+  const melody = {4:M1,6:M2,8:M1,10:M3,14:M2,17:M1,19:M1,21:M3,23:END};
+  const t0 = 0.3;
+  for (let bar = 0; bar < 25; bar++){
+    const T = t0 + bar*BAR;
+    if (bar === 16) continue;                                   // the silence: every light goes out
+    if (bar === 12){                                            // dissonance: Bb cluster over E, tremolo
+      [52,64,70,74,77].forEach((m,i)=>{ voice('sawtooth',m,T,BAR,0.05,(i%2?-.5:.5),{a:0.4,lp:1600,detune:i*3,trem:7}); });
+      voice('triangle',40,T,BAR,0.3,0,{a:0.05,lp:400});
+      voice('square',70,T,BAR*0.95,0.07,0.1,{a:0.03,lp:3000,vib:18}); voice('triangle',70,T,BAR*0.95,0.12,0.1,{a:0.03,vib:18});
+      noiseHit(T+BAR-0.6,0.6,0.15,'highpass',4000,0.3);
+      continue;
+    }
+    if (bar === 13){                                            // resolution to A minor
+      [45,57,60,64,69].forEach((m,i)=>voice('sawtooth',m,T,BAR,0.05,(i%2?-.4:.4),{a:0.05,lp:1400}));
+      voice('triangle',33,T,BAR,0.35,0,{lp:300});
+      voice('square',69,T,BAR*0.9,0.07,0,{a:0.02,lp:3000,vib:10}); voice('triangle',69,T,BAR*0.9,0.12,0,{vib:10});
+      kick(T); noiseHit(T,1.6,0.12,'highpass',5000,0.2);
+      continue;
+    }
+    const ci = bar % 4;
+    const last = bar === 24;
+    CH[ci].forEach((m,i)=>{ voice('sawtooth',m,T,last?BAR*1.4:BAR,0.035,-0.5,{a:0.25,r:0.3,lp:1200,detune:-7});
+                           voice('sawtooth',m,T,last?BAR*1.4:BAR,0.035,0.5,{a:0.25,r:0.3,lp:1200,detune:7}); });
+    for (let b = 0; b < 4; b++){ const m = (b===2? ROOT[ci]+12 : ROOT[ci]) - (b===3?0:0); voice('triangle',m,T+b*BEAT,BEAT*0.9,0.32,0,{lp:500,r:0.1}); voice('sine',m-12,T+b*BEAT,BEAT*0.9,0.18,0,{r:0.1}); }
+    if (bar >= 4 && !last){
+      kick(T); kick(T+2*BEAT); if (bar % 2) kick(T+3.5*BEAT);
+      snare(T+BEAT); snare(T+3*BEAT);
+      for (let e=0;e<8;e++) hat(T+e*BEAT/2, e===7);
+    }
+  }
+  for (const k in melody){
+    const T = t0 + (+k)*BAR, notes = melody[k];
+    notes.forEach(([b,d,m])=>{ const t = T + b*BEAT, dur = d*BEAT*0.92;
+      voice('square',m,t,dur,0.06,0.05,{a:0.012,r:0.06,lp:2800,vib:8});
+      voice('triangle',m,t,dur,0.16,0.05,{a:0.012,r:0.06,vib:8});
+      voice('sine',m+12,t,dur,0.03,0.05,{a:0.02,r:0.05}); });
+  }
+  const rendered = await oc.startRendering();
+  setBuffer(rendered, 'demo: a minor apartment, 60s');
+}
+
+// ---------------------------------------------------------------- features
+const F = { rms:0, rmsS:0, sub:0, bass:0, mid:0, high:0, centroid:0, flux:0, onset:false, onsetStr:0,
+            chroma:new Float32Array(12), chromaFast:new Float32Array(12), chromaSlow:new Float32Array(12),
+            pitchHz:0, midi:0, clarity:0, balance:0, chord:'', chordRoot:0, chordQual:'' };
+const fluxHist = []; let lastOnsetT = -1, beatEMA = 0.6, lights = 0;
+function binHz(k){ return k * ctx.sampleRate / FFT; }
+function analyse(t){
+  analyser.getFloatFrequencyData(freqDb); analyser.getFloatTimeDomainData(timeBuf);
+  const N = freqDb.length, sr = ctx.sampleRate;
+  let flux = 0, sum = 0, wsum = 0, sub=0,bass=0,mid=0,high=0, cs=0,cb=0,cm=0,ch=0;
+  const chroma = F.chroma; chroma.fill(0);
+  for (let k = 1; k < N; k++){
+    const m = freqDb[k] > -160 ? Math.pow(10, freqDb[k]/20) : 0;
+    mag[k] = m; const f = k*sr/FFT;
+    const d = m - prevMag[k]; if (d > 0 && f < 12000) flux += d;
+    prevMag[k] = m; sum += m; wsum += m*f;
+    if (f < 60){ sub += m; cs++; } else if (f < 250){ bass += m; cb++; } else if (f < 2000){ mid += m; cm++; } else if (f < 10000){ high += m; ch++; }
+    if (f > 55 && f < 4200 && m > 0){ const midi = 69 + 12*Math.log2(f/440); const pc = ((Math.round(midi) % 12) + 12) % 12;
+      const w = 1 - Math.abs(midi - Math.round(midi)); chroma[pc] += m*m*w; }
+  }
+  F.sub = sub/Math.max(1,cs); F.bass = bass/Math.max(1,cb); F.mid = mid/Math.max(1,cm); F.high = high/Math.max(1,ch);
+  F.centroid = sum > 0 ? wsum/sum : 0;
+  let mx = 0; for (let i=0;i<12;i++) mx = Math.max(mx, chroma[i]);
+  for (let i=0;i<12;i++){ chroma[i] = mx > 0 ? chroma[i]/mx : 0;
+    F.chromaFast[i] = F.chromaFast[i]*0.6 + chroma[i]*0.4; F.chromaSlow[i] = F.chromaSlow[i]*0.92 + chroma[i]*0.08; }
+  // RMS
+  let r = 0; for (let i=0;i<timeBuf.length;i++) r += timeBuf[i]*timeBuf[i];
+  F.rms = Math.sqrt(r/timeBuf.length); F.rmsS = F.rmsS*0.85 + F.rms*0.15;
+  // stereo balance via splitter
+  anL.getFloatTimeDomainData(tL); anR.getFloatTimeDomainData(tR);
+  let l=0, rr=0; for (let i=0;i<tL.length;i++){ l += tL[i]*tL[i]; rr += tR[i]*tR[i]; }
+  F.balance = F.balance*0.9 + 0.1*((Math.sqrt(rr) - Math.sqrt(l)) / (Math.sqrt(rr) + Math.sqrt(l) + 1e-9));
+  // spectral flux onset, adaptive threshold
+  F.flux = flux; fluxHist.push(flux); if (fluxHist.length > 43) fluxHist.shift();
+  let mean = 0; for (const v of fluxHist) mean += v; mean /= fluxHist.length;
+  let vr = 0; for (const v of fluxHist) vr += (v-mean)*(v-mean); const sd = Math.sqrt(vr/fluxHist.length);
+  F.onset = false;
+  if (flux > mean + 1.4*sd && flux > 0.4 && F.rms > 0.006 && t - lastOnsetT > 0.09){
+    F.onset = true; F.onsetStr = Math.min(1, (flux - mean)/(sd*4 + 1e-6));
+    if (lastOnsetT > 0){ const ioi = t - lastOnsetT; if (ioi > 0.22 && ioi < 1.3) beatEMA = beatEMA*0.85 + ioi*0.15; }
+    lastOnsetT = t;
+  }
+  // autocorrelation pitch (normalized difference function, YIN-lite), melody range 150-1200Hz
+  pitchDetect(sr);
+  // chord (implied harmony) by triad templates on slow chroma
+  let best = -1e9, br = 0, bq = '';
+  for (let rt=0; rt<12; rt++) for (const [q, th] of [['',4],['m',3]]){
+    const c = F.chromaSlow; const s = c[rt]*1.2 + c[(rt+th)%12] + c[(rt+7)%12]*0.9 - 0.35*(c[(rt+1)%12] + c[(rt+6)%12] + c[(rt+(q?4:3))%12]);
+    if (s > best){ best = s; br = rt; bq = q; } }
+  F.chordRoot = br; F.chordQual = bq; F.chord = best > 0.6 ? NOTE_NAMES[br] + bq : '-';
+  lights += ((Math.min(1, Math.pow(Math.max(0,(F.rmsS - 0.004)/0.05), 0.6))) - lights) * 0.08;
+}
+const dif = new Float32Array(400);
+function pitchDetect(sr){
+  const n = 1024, minL = Math.floor(sr/1200), maxL = Math.min(399, Math.ceil(sr/150));
+  const off = timeBuf.length - n - maxL;
+  let run = 0; dif[0] = 1;
+  for (let L = 1; L <= maxL; L++){
+    let s = 0; for (let i = 0; i < n; i++){ const d = timeBuf[off+i] - timeBuf[off+i+L]; s += d*d; }
+    run += s; dif[L] = run > 0 ? s*L/run : 1;
+  }
+  let lag = -1;
+  for (let L = minL; L < maxL; L++){ if (dif[L] < 0.18 && dif[L] < dif[L-1] && dif[L] <= dif[L+1]){ lag = L; break; } }
+  if (lag < 0){ let mn = 1e9; for (let L=minL; L<maxL; L++) if (dif[L] < mn){ mn = dif[L]; lag = L; } if (mn > 0.35) lag = -1; }
+  if (lag > 0 && F.rms > 0.008){
+    const a = dif[lag-1], b = dif[lag], c = dif[lag+1]; const den = a - 2*b + c; const sh = den !== 0 ? 0.5*(a - c)/den : 0;
+    F.pitchHz = sr/(lag + Math.max(-1,Math.min(1,sh))); F.clarity = 1 - b; F.midi = 69 + 12*Math.log2(F.pitchHz/440);
+  } else { F.pitchHz = 0; F.clarity = 0; }
+}
+
+// ---------------------------------------------------------------- melody + expectation (interval-history Markov)
+const IV = 25;                                       // intervals -12..+12
+let table = [], uni = new Float32Array(IV);
+let curNote = null, pend = null, pendN = 0, lastNote = null, lastNoteT = -1, lastInt = 0, ioiEMA = 0.6, silentN = 0, onsetSinceNote = false;
+let notes = [];                                       // {t, end, midi, hit}
+let shadow = null; const lingering = [];              // shadows left in empty doorways
+let hits = 0, misses = 0, surpriseFlash = 0, lastT = 0;
+let resident = { floor: 0, y: 0, vis: 0, x: 0 };
+function resetTracking(full){
+  curNote = null; pend = null; pendN = 0; shadow = null; lingering.length = 0; notes = []; lastNoteT = -1; lastT = tNow();
+  footprints.length = 0; dust.length = 0; fluxHist.length = 0; lastOnsetT = -1;
+  if (full){ table = []; for (let i=0;i<IV;i++) table.push(new Float32Array(IV)); uni = new Float32Array(IV); hits = misses = 0; lastNote = null; lastInt = 0; ioiEMA = 0.6; beatEMA = 0.6; }
+}
+
+function predict(){
+  const row = table[lastInt + 12]; let s = 0, bi = 12, bv = -1;
+  for (let i=0;i<IV;i++){ s += row[i]; if (row[i] > bv){ bv = row[i]; bi = i; } }
+  if (s < 1){ s = 0; bv = -1; for (let i=0;i<IV;i++){ s += uni[i]; if (uni[i] > bv){ bv = uni[i]; bi = i; } } }
+  if (s < 1) return { iv: lastInt === 0 ? -1 : -Math.sign(lastInt), conf: 0.1 };   // naive prior: step back toward home
+  return { iv: bi - 12, conf: bv / s };
+}
+function trackMelody(t){
+  if (replay) return;
+  if (F.onset) onsetSinceNote = true;
+  const voiced = F.pitchHz > 0 && F.clarity > 0.62;
+  if (voiced){
+    silentN = 0;
+    const m = Math.round(F.midi);
+    if (pend === m) pendN++; else { pend = m; pendN = 1; }
+    if (pendN >= 3 && (curNote === null || m !== curNote.midi || (onsetSinceNote && t - curNote.t > 0.12))) commitNote(m, t - 0.03);
+  } else {
+    silentN++;
+    if (silentN > 6 && curNote){ curNote.end = t; curNote = null; }
+  }
+  if (curNote) curNote.end = t;
+  // shadow timeline
+  if (shadow){
+    if (shadow.state === 'waiting' && t >= shadow.openT) shadow.state = 'open';
+    if (shadow.state !== 'resolved' && t > shadow.expT + Math.max(0.7, ioiEMA*1.6)) missShadow(t, null);
+  }
+}
+function commitNote(m, t){
+  if (curNote) curNote.end = t;
+  onsetSinceNote = false;
+  const n = { t, end: t, midi: m, hit: null };
+  // judge the waiting shadow
+  if (shadow && shadow.state !== 'resolved'){
+    if (((m % 12)+12)%12 === shadow.pc){ shadow.state = 'resolved'; shadow.hitT = t; shadow.hit = true; n.hit = true; hits++;
+      lingering.push(shadow); }
+    else { n.hit = false; missShadow(t, m); }
+  }
+  // learn the interval transition
+  if (lastNote !== null && t - lastNoteT < 2.5){
+    const iv = Math.max(-12, Math.min(12, m - lastNote));
+    table[lastInt + 12][iv + 12] += 1; uni[iv + 12] += 1;
+    // gentle forgetting so the tower adapts to new sections
+    if (Math.random() < 0.05){ for (const row of table) for (let i=0;i<IV;i++) row[i] *= 0.97; }
+    lastInt = iv;
+    const ioi = t - lastNoteT; if (ioi > 0.1 && ioi < 2) ioiEMA = ioiEMA*0.75 + ioi*0.25;
+  } else if (lastNote !== null) lastInt = 0;
+  lastNote = m; lastNoteT = t; curNote = n; notes.push(n);
+  while (notes.length && t - notes[0].end > SWEEP) notes.shift();
+  // the next expectation: a figure behind a door that opens half a beat early
+  const p = predict(); const pm = m + p.iv; const pc = ((pm % 12)+12)%12;
+  const expT = t + ioiEMA; const openT = Math.max(t + 0.04, expT - beatEMA/2);
+  shadow = { pc, midi: pm, expT, openT, conf: p.conf, state: 'waiting', bornT: t, hit: false, x: 0 };
+}
+function missShadow(t, actual){
+  if (!shadow || shadow.state === 'resolved') return;
+  shadow.state = 'resolved'; shadow.hit = false; shadow.hitT = t; shadow.actual = actual; misses++; surpriseFlash = 1;
+  lingering.push(shadow); if (lingering.length > 14) lingering.shift();
+  if (actual === null) shadow = null;   // a rest: nobody came at all
+}
+
+// ---------------------------------------------------------------- per-floor replay
+let replay = null;
+function floorFreqs(pc){ const fs = []; for (let o = -4; o <= 4; o++){ const f = 440*Math.pow(2,(pc-9)/12 + o); if (f > 40 && f < 9000) fs.push(f); } return fs; }
+function startReplay(pc){
+  if (!buffer) return; ensureCtx(); cancelReplay();
+  const t1 = tNow(), t0 = Math.max(0, t1 - SWEEP); if (t1 - t0 < 0.3) return;
+  const was = playing; pause();
+  const s = ctx.createBufferSource(); s.buffer = buffer;
+  const sum = ctx.createGain(); sum.gain.value = 3.2;
+  const fl = floorFreqs(pc).map(f => { const b = ctx.createBiquadFilter(); b.type = 'bandpass'; b.frequency.value = f; b.Q.value = 22; s.connect(b); b.connect(sum); return b; });
+  const lp = ctx.createBiquadFilter(); lp.type = 'peaking'; lp.frequency.value = 900; lp.gain.value = -3;
+  sum.connect(lp); lp.connect(ctx.destination);
+  const me = { pc, s, t0, t1, start: ctx.currentTime, was, nodes: [sum, lp, ...fl] };
+  s.onended = () => { if (replay === me) finishReplay(); };
+  s.start(0, t0, t1 - t0); replay = me; dismissOverlay();
+}
+function finishReplay(){ const r = replay; if (!r) return; replay = null; try { r.s.stop(); } catch(e) {} r.nodes.forEach(n=>{ try{n.disconnect();}catch(e){} });
+  pauseOffset = r.t1; if (r.was) play(r.t1); }
+function cancelReplay(){ if (replay) finishReplay(); }
+
+// ---------------------------------------------------------------- geometry
+function geo(){
+  const top = 70, bottom = H - 86;
+  const fh = Math.max(18, (bottom - top - 40) / FLOORS);
+  const bw = Math.min(W * 0.64, 1100), bx = (W - bw)/2 + Math.min(60, W*0.03);
+  const base = top + 40 + fh*FLOORS;
+  return { bx, bw, fh, base, top: base - fh*FLOORS };
+}
+const floorY = (G, i) => G.base - (i+1)*G.fh;          // top of floor i
+const xForTime = (G, t) => G.bx + 14 + (((t % SWEEP) + SWEEP) % SWEEP) / SWEEP * (G.bw - 28);
+
+// ---------------------------------------------------------------- scenery helpers
+let stars = [];
+function layoutStars(){ stars = []; for (let i=0;i<160;i++) stars.push({ x: Math.random()*W, y: Math.random()*H*0.8, r: Math.random()*1.2+0.2, p: Math.random()*6 }); }
+const hueOf = pc => (pc*30 + 20) % 360;
+const footprints = [], dust = [];
+const lampSwing = new Float32Array(FLOORS*3), lampVel = new Float32Array(FLOORS*3);
+
+function person(x, y, h, o){
+  o = o || {};
+  const head = h*0.13, sh = y - h*0.72, hip = y - h*0.4, lean = o.lean || 0, ph = o.phase || 0, step = o.step || 0;
+  g.lineCap = 'round'; g.lineWidth = Math.max(1.2, h*0.1);
+  g.beginPath();
+  g.moveTo(x + lean*h*0.2, sh); g.lineTo(x, hip);                                   // torso
+  g.moveTo(x, hip); g.lineTo(x + Math.sin(ph)*h*0.18*step, y);                         // legs
+  g.moveTo(x, hip); g.lineTo(x - Math.sin(ph)*h*0.18*step, y);
+  const aL = o.armL != null ? o.armL : -Math.sin(ph)*0.5*step, aR = o.armR != null ? o.armR : Math.sin(ph)*0.5*step;
+  g.moveTo(x + lean*h*0.2, sh + h*0.04); g.lineTo(x + lean*h*0.2 + Math.sin(aL)*h*0.26, sh + h*0.04 + Math.cos(aL)*h*0.26);
+  g.moveTo(x + lean*h*0.2, sh + h*0.04); g.lineTo(x + lean*h*0.2 + Math.sin(aR)*h*0.26, sh + h*0.04 + Math.cos(aR)*h*0.26);
+  g.stroke();
+  g.beginPath(); g.arc(x + lean*h*0.25, sh - head*1.1 + (o.headDrop||0)*h*0.08, head, 0, Math.PI*2); g.fill();
+}
+
+// private lives: each floor's resident, revealed when the lights go out
+function drawLife(i, x, y, h, t, a){
+  g.save(); g.globalAlpha = a;
+  const glow = (cx, cy, r, col) => { const gr = g.createRadialGradient(cx,cy,0,cx,cy,r); gr.addColorStop(0,col); gr.addColorStop(1,'rgba(0,0,0,0)'); g.fillStyle = gr; g.fillRect(cx-r,cy-r,r*2,r*2); };
+  const flick = 0.85 + 0.15*Math.sin(t*13 + i) * Math.sin(t*7.3);
+  g.fillStyle = g.strokeStyle = '#0b0a10';
+  switch(i){
+    case 0: glow(x+h*0.3, y-h*0.5, h*0.9, `rgba(255,190,110,${0.35*flick})`); g.fillStyle=g.strokeStyle='#0b0a10'; person(x, y, h, {armL:-1.2, armR:1.3+0.2*Math.sin(t*2)}); g.fillStyle='#d8cdb0'; g.fillRect(x+h*0.18, y-h*0.62+Math.sin(t*2)*2, h*0.16, h*0.11); break;
+    case 1: glow(x, y-h*0.4, h*0.8, 'rgba(150,170,230,0.25)'); g.fillStyle='#0b0a10'; g.beginPath(); g.ellipse(x, y-h*0.18, h*0.22, h*0.16, 0, 0, Math.PI*2); g.fill();
+      g.beginPath(); g.arc(x+h*0.18, y-h*0.38, h*0.1, 0, Math.PI*2); g.fill(); g.beginPath(); g.moveTo(x+h*0.12,y-h*0.45); g.lineTo(x+h*0.15,y-h*0.55); g.lineTo(x+h*0.2,y-h*0.46); g.moveTo(x+h*0.2,y-h*0.47); g.lineTo(x+h*0.25,y-h*0.55); g.lineTo(x+h*0.27,y-h*0.43); g.fill();
+      g.strokeStyle='#0b0a10'; g.lineWidth=h*0.05; g.beginPath(); g.moveTo(x-h*0.2,y-h*0.15); g.quadraticCurveTo(x-h*0.45,y-h*(0.3+0.1*Math.sin(t*1.5)),x-h*0.35,y-h*0.5); g.stroke(); break;
+    case 2: glow(x, y-h*0.5, h*1.0, 'rgba(255,140,180,0.22)'); g.fillStyle=g.strokeStyle='#0b0a10'; person(x + Math.sin(t*1.3)*h*0.4, y, h, {phase:t*3, step:0.8, armL:-2.6+Math.sin(t*2)*0.4, armR:2.5-Math.sin(t*2)*0.4, lean:Math.sin(t*1.3)*0.4}); break;
+    case 3: glow(x, y-h*0.5, h*0.8, 'rgba(160,220,150,0.22)'); g.fillStyle=g.strokeStyle='#0b0a10'; person(x, y, h, {armR:1.9, lean:0.3});
+      g.fillRect(x+h*0.42, y-h*0.25, h*0.14, h*0.25); g.lineWidth=1; g.beginPath(); g.moveTo(x+h*0.49,y-h*0.25); g.lineTo(x+h*0.42,y-h*0.42); g.moveTo(x+h*0.49,y-h*0.25); g.lineTo(x+h*0.58,y-h*0.38); g.stroke();
+      g.strokeStyle='rgba(140,180,255,0.7)'; g.beginPath(); for (let k=0;k<3;k++){ const d=((t*1.6+k*0.33)%1); g.moveTo(x+h*0.4, y-h*0.5+d*h*0.25); g.lineTo(x+h*0.4+1, y-h*0.5+d*h*0.25+2);} g.stroke(); break;
+    case 4: glow(x+h*0.2, y-h*0.45, h*0.7, `rgba(255,210,140,${0.4*flick})`); g.fillStyle=g.strokeStyle='#0b0a10'; person(x-h*0.1, y, h*0.9, {lean:0.6, armR:1.6+0.15*Math.sin(t*8), armL:1.2, headDrop:1});
+      g.fillRect(x-h*0.05, y-h*0.42, h*0.6, h*0.04); g.fillStyle=`rgba(255,220,150,${0.9*flick})`; g.fillRect(x+h*0.45, y-h*0.52, 2, 4); break;
+    case 5: glow(x, y-h*0.25, h*0.6, 'rgba(120,140,255,0.18)'); g.fillStyle='#0b0a10'; g.fillRect(x-h*0.5, y-h*0.22, h, h*0.12);
+      g.beginPath(); g.ellipse(x, y-h*0.28, h*0.4, h*0.09, 0, 0, Math.PI*2); g.fill(); g.beginPath(); g.arc(x-h*0.42, y-h*0.3, h*0.1, 0, Math.PI*2); g.fill();
+      g.fillStyle='rgba(255,170,90,0.8)'; g.fillRect(x+h*0.38, y-h*0.32, h*0.12, h*0.08);
+      g.fillStyle='rgba(220,220,255,0.6)'; g.font=`${Math.max(8,h*0.18)}px Georgia`; g.fillText('z', x-h*0.35+Math.sin(t)*2, y-h*0.5-((t*8)%10)); break;
+    case 6: glow(x+h*0.3, y-h*0.2, h*0.7, `rgba(255,120,60,${0.35*flick})`); g.fillStyle=g.strokeStyle='#0b0a10'; person(x, y, h, {armR:1.5+0.4*Math.sin(t*3)});
+      g.fillRect(x+h*0.22, y-h*0.32, h*0.24, h*0.14); g.strokeStyle='rgba(220,220,230,0.4)'; g.lineWidth=1.2; g.beginPath();
+      for (let k=0;k<2;k++){ const ox = x+h*0.3+k*h*0.08; g.moveTo(ox, y-h*0.35); g.bezierCurveTo(ox+4, y-h*0.5, ox-4, y-h*0.6, ox+2, y-h*(0.75+0.05*Math.sin(t*2+k))); } g.stroke(); break;
+    case 7: glow(x, y-h*0.4, h*0.8, 'rgba(255,200,150,0.18)'); g.fillStyle=g.strokeStyle='#0b0a10'; g.fillRect(x-h*0.05, y-h*0.42, h*0.7, h*0.26); g.fillRect(x, y-h*0.16, h*0.04, h*0.16); g.fillRect(x+h*0.58, y-h*0.16, h*0.04, h*0.16);
+      person(x-h*0.25, y, h*0.85, {armL:1.6+0.2*Math.sin(t*5), armR:1.6+0.2*Math.cos(t*4), lean:0.3}); break;
+    case 8: glow(x+h*0.5, y-h*0.7, h*0.5, 'rgba(180,200,255,0.25)'); g.fillStyle=g.strokeStyle='#0b0a10'; person(x, y, h, {armR:2.2, armL:2.0});
+      g.lineWidth=h*0.08; g.beginPath(); g.moveTo(x+h*0.1, y-h*0.78); g.lineTo(x+h*0.6, y-h*0.95); g.stroke(); g.lineWidth=1.5; g.beginPath(); g.moveTo(x+h*0.3,y-h*0.85); g.lineTo(x+h*0.2,y); g.moveTo(x+h*0.3,y-h*0.85); g.lineTo(x+h*0.45,y); g.stroke(); break;
+    case 9: glow(x, y-h*0.45, h*0.8, 'rgba(255,240,200,0.22)'); g.fillStyle=g.strokeStyle='#0b0a10'; g.fillRect(x-h*0.1, y-h*0.42, h*0.8, h*0.05);
+      person(x-h*0.25, y, h, {armR:1.7, armL:1.4}); g.beginPath(); const ix = x+h*0.15+Math.sin(t*1.8)*h*0.2; g.moveTo(ix, y-h*0.43); g.lineTo(ix+h*0.18, y-h*0.43); g.lineTo(ix+h*0.12, y-h*0.52); g.closePath(); g.fill(); break;
+    case 10: glow(x+h*0.3, y-h*0.35, h*0.7, `rgba(255,170,80,${0.3*flick})`); g.fillStyle=g.strokeStyle='#0b0a10'; person(x, y, h*0.9, {armR:1.3, lean:0.4, headDrop:0.6});
+      g.fillRect(x+h*0.22, y-h*0.45, h*0.32, h*0.2); g.fillStyle='rgba(255,190,100,0.8)'; g.fillRect(x+h*0.26+((Math.sin(t*0.7)+1)/2)*h*0.22, y-h*0.42, 2, h*0.06); break;
+    case 11: { glow(x, y-h*0.25, h*0.6, `rgba(255,230,160,${0.25*flick})`); g.fillStyle='#0b0a10'; g.beginPath(); g.moveTo(x-h*0.5,y); g.quadraticCurveTo(x-h*0.1,y-h*0.7,x+h*0.4,y); g.fill();
+      const bx = x + Math.sin(t*0.9)*h*0.15; g.fillStyle='rgba(255,240,190,0.9)'; g.beginPath(); g.arc(bx, y-h*0.25, 2, 0, Math.PI*2); g.fill(); } break;
+  }
+  g.restore();
+}
+
+function drawDoor(x, yTop, fh, open, inner, frame){
+  const dw = fh*0.34, dh = fh*0.72, y0 = yTop + fh - dh - fh*0.06;
+  g.fillStyle = inner; g.fillRect(x - dw/2, y0, dw, dh);
+  g.strokeStyle = frame; g.lineWidth = 1.5; g.strokeRect(x - dw/2, y0, dw, dh);
+  // door leaf swinging toward the viewer
+  const lw = dw*(1 - open*0.85), sk = open*fh*0.12;
+  g.fillStyle = '#1d1720'; g.beginPath();
+  g.moveTo(x - dw/2, y0); g.lineTo(x - dw/2 + lw, y0 - sk); g.lineTo(x - dw/2 + lw, y0 + dh + sk*0.6); g.lineTo(x - dw/2, y0 + dh); g.closePath(); g.fill();
+  g.strokeStyle = 'rgba(255,230,200,0.15)'; g.stroke();
+  return { y0, dw, dh };
+}
+
+// ---------------------------------------------------------------- render
+let hud = true, lastFrame = performance.now(), overlayGone = false, firstT = performance.now();
+function dismissOverlay(){ if (!overlayGone){ overlayGone = true; overlay.style.opacity = 0; } }
+function fmt(s){ s = Math.max(0, s|0); return (s/60|0) + ':' + String(s%60).padStart(2,'0'); }
+
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.1, (now - lastFrame)/1000); lastFrame = now;
+  const T = now/1000;
+  if (!overlayGone && now - firstT > 9000) dismissOverlay();
+  const t = tNow();
+  if (ctx && buffer && (playing || replay)){ analyse(t); if (playing) trackMelody(t); }
+  else { lights += (0 - lights)*0.03; F.rmsS *= 0.95; for (let i=0;i<12;i++){ F.chromaFast[i]*=0.96; F.chromaSlow[i]*=0.98; } }
+  if (t < lastT - 0.5) resetTracking(); lastT = t;
+  if (!seekDragging && buffer){ seek.value = Math.round(t/duration()*1000) || 0; }
+  timeEl.textContent = fmt(t) + ' / ' + fmt(duration());
+
+  const G = geo();
+  // ---- sky
+  const ch = hueOf(F.chordRoot);
+  const sky = g.createLinearGradient(0,0,0,H);
+  sky.addColorStop(0, `hsl(${230 + F.balance*40}, 35%, ${4 + lights*3}%)`);
+  sky.addColorStop(0.7, `hsl(${ch}, 25%, ${6 + lights*4}%)`);
+  sky.addColorStop(1, '#040308');
+  g.fillStyle = sky; g.fillRect(0,0,W,H);
+  for (const s of stars){ const a = (0.35 + 0.35*Math.sin(T*1.3 + s.p)) * (1 - lights*0.6) + F.high*20; g.fillStyle = `rgba(230,225,255,${Math.min(0.9,a)})`; g.fillRect(s.x, s.y, s.r, s.r); }
+  // distant tower (the one floor 8's telescope looks at)
+  g.fillStyle = '#0a0a12'; g.fillRect(W*0.04, G.top + G.fh*3, W*0.08, G.base - G.top - G.fh*3);
+  for (let i=0;i<18;i++){ const on = Math.sin(i*12.9898)*43758 % 1; if (on > 0.3) continue; g.fillStyle = 'rgba(255,200,120,0.25)'; g.fillRect(W*0.05 + (i%3)*W*0.022, G.top + G.fh*3.5 + (i/3|0)*G.fh*1.3, W*0.012, G.fh*0.4); }
+  // street
+  g.fillStyle = '#08070b'; g.fillRect(0, G.base, W, H - G.base);
+  g.fillStyle = `rgba(255,190,120,${0.05 + lights*0.08})`; g.fillRect(0, G.base, W, 2);
+
+  // ---- building shell
+  const shake = (F.sub*40 + (F.onset ? F.onsetStr*1.5 : 0)) * 0.6;
+  g.save(); g.translate((Math.random()-0.5)*shake*0.3, 0);
+  g.fillStyle = '#120f16'; g.fillRect(G.bx - 10, G.top - 12, G.bw + 20, G.base - G.top + 12);
+  // roof: water tower, antenna, sign
+  g.fillStyle = '#100d14'; g.fillRect(G.bx + G.bw*0.72, G.top - 60, G.bw*0.1, 40); g.beginPath(); g.moveTo(G.bx+G.bw*0.71, G.top-60); g.lineTo(G.bx+G.bw*0.77, G.top-78); g.lineTo(G.bx+G.bw*0.83, G.top-60); g.fill();
+  g.strokeStyle = '#191520'; g.lineWidth = 2; g.beginPath(); g.moveTo(G.bx+G.bw*0.2, G.top-12); g.lineTo(G.bx+G.bw*0.2, G.top-58); g.stroke();
+  g.fillStyle = `rgba(255,60,60,${0.4 + 0.6*(Math.sin(T*2)>0)})`; g.beginPath(); g.arc(G.bx+G.bw*0.2, G.top-60, 2.5, 0, Math.PI*2); g.fill();
+  g.font = `${Math.max(10, G.fh*0.32)}px Georgia`; g.textAlign = 'left'; g.fillStyle = `hsla(${ch},60%,70%,${0.25 + lights*0.5})`;
+  g.fillText('THE SINGLE LINE  ·  ' + (trackName || 'vacant'), G.bx + G.bw*0.24, G.top - 22);
+
+  const melodyFloor = curNote ? ((curNote.midi%12)+12)%12 : resident.floor;
+  // ---- floors
+  for (let i = 0; i < FLOORS; i++){
+    const y = floorY(G, i), fh = G.fh;
+    const c = F.chromaFast[i];
+    const isReplay = replay && replay.pc === i;
+    const dim = replay && !isReplay ? 0.25 : 1;
+    const L = lights * dim;
+    // wall wash: floor's own pitch hue, brightness by its chroma and the RMS (window brightness)
+    g.fillStyle = `hsl(${hueOf(i)}, ${20 + 40*c}%, ${3 + L*(5 + 16*c)}%)`;
+    g.fillRect(G.bx, y + 1, G.bw, fh - 2);
+    // decorative doors
+    for (let d = 0; d < 6; d++){ const dx = G.bx + G.bw*(0.09 + d*0.165); drawDoor(dx, y, fh, 0, '#07060a', `rgba(255,220,180,${0.05 + 0.1*L})`); }
+    // lamps (implied harmony colour), swinging from footsteps above
+    for (let k = 0; k < 3; k++){
+      const li = i*3 + k; lampVel[li] += -lampSwing[li]*30*dt - lampVel[li]*2*dt; lampSwing[li] += lampVel[li]*dt;
+      const lx0 = G.bx + G.bw*(0.18 + k*0.32), ly0 = y + 2, len = fh*0.28;
+      const lx = lx0 + Math.sin(lampSwing[li])*len, ly = ly0 + Math.cos(lampSwing[li])*len;
+      g.strokeStyle = 'rgba(0,0,0,0.6)'; g.lineWidth = 1; g.beginPath(); g.moveTo(lx0, ly0); g.lineTo(lx, ly); g.stroke();
+      const inten = L * (0.25 + 0.75*Math.max(c, F.chromaSlow[F.chordRoot]*0.5));
+      const cone = g.createRadialGradient(lx, ly, 1, lx, ly + fh*0.5, fh*0.9);
+      const sat = F.chordQual === 'm' ? 45 : 70;
+      cone.addColorStop(0, `hsla(${ch}, ${sat}%, 70%, ${0.55*inten})`); cone.addColorStop(1, `hsla(${ch}, ${sat}%, 50%, 0)`);
+      g.fillStyle = cone; g.beginPath(); g.moveTo(lx, ly); g.lineTo(lx - fh*0.7, y + fh); g.lineTo(lx + fh*0.7, y + fh); g.closePath(); g.fill();
+      g.fillStyle = `hsla(${ch}, 80%, ${30 + 50*inten}%, 1)`; g.beginPath(); g.arc(lx, ly, Math.max(2, fh*0.06), 0, Math.PI*2); g.fill();
+    }
+    // private life: always there, only visible when the lights go
+    const lifeA = Math.max(0.06, Math.pow(1 - lights, 1.6)) * (replay && !isReplay ? 0.4 : 1);
+    const lx = G.bx + G.bw*(i % 2 ? 0.86 : 0.93) - (i%3)*G.bw*0.02;
+    drawLife(i, lx, y + fh - 3, fh*0.72, T, lifeA);
+    if (lifeA > 0.5){ g.fillStyle = `rgba(220,210,190,${(lifeA-0.5)*1.4})`; g.font = `italic ${Math.max(9, Math.min(13, fh*0.27))}px Georgia`; g.textAlign = 'right';
+      g.fillText(LIVES[i].slice(5), lx - fh*0.8, y + fh*0.45); }
+    // replay highlight: a light travelling along this floor's hallway
+    if (isReplay){
+      const p = Math.min(1, (ctx.currentTime - replay.start) / (replay.t1 - replay.t0)); const rt = replay.t0 + p*(replay.t1 - replay.t0);
+      const rx = xForTime(G, rt);
+      g.strokeStyle = `hsla(${hueOf(i)},80%,70%,0.9)`; g.lineWidth = 2; g.strokeRect(G.bx + 1, y + 1, G.bw - 2, fh - 2);
+      const rg = g.createRadialGradient(rx, y + fh/2, 0, rx, y + fh/2, fh); rg.addColorStop(0, `hsla(${hueOf(i)},90%,75%,0.8)`); rg.addColorStop(1, 'rgba(0,0,0,0)');
+      g.fillStyle = rg; g.fillRect(rx - fh, y, fh*2, fh);
+      g.fillStyle = '#f2e6c8'; g.font = `${Math.max(10, fh*0.3)}px Georgia`; g.textAlign = 'left';
+      g.fillText(`listening through the walls of floor ${NOTE_NAMES[i]}  (${fmt(replay.t0)}-${fmt(replay.t1)})  esc to leave`, G.bx + 10, y + fh*0.32);
+    }
+    // slab
+    g.fillStyle = '#1b1720'; g.fillRect(G.bx - 10, y + fh - 2, G.bw + 20, 3);
+    // floor label + chroma meter (balcony)
+    g.textAlign = 'right'; g.font = `${Math.max(10, fh*0.34)}px Georgia`;
+    g.fillStyle = i === melodyFloor && curNote ? '#ffe7b0' : `rgba(220,210,190,${0.35 + 0.5*c})`;
+    g.fillText(NOTE_NAMES[i], G.bx - 18, y + fh*0.62);
+    g.fillStyle = `hsla(${hueOf(i)},70%,60%,${0.25 + 0.6*c})`; g.fillRect(G.bx + G.bw + 12, y + fh*0.3, 4 + c*44, fh*0.4);
+  }
+
+  // ---- melody trail: the last ten seconds of the line, as warm footprints on each floor
+  for (const n of notes){
+    const age = t - n.t; if (age > SWEEP || age < 0) continue;
+    const pc = ((n.midi%12)+12)%12, y = floorY(G, pc);
+    const x0 = xForTime(G, n.t); let x1 = xForTime(G, n.end); if (x1 < x0) x1 = G.bx + G.bw - 14;
+    const a = (1 - age/SWEEP) * (replay && replay.pc !== pc ? 0.3 : 1);
+    const oct = (n.midi - 60) / 24;
+    const yy = y + G.fh*(0.88 - Math.max(0, Math.min(0.5, oct*0.5 + 0.25)));
+    g.fillStyle = n.hit === true ? `rgba(255,210,120,${0.75*a})` : n.hit === false ? `rgba(140,180,255,${0.75*a})` : `rgba(240,225,200,${0.6*a})`;
+    g.fillRect(x0, yy - 2, Math.max(3, x1 - x0), 4);
+  }
+
+  // ---- ghost voices: neighbours humming through the walls on secondary chroma peaks
+  const order = [...Array(12).keys()].sort((a,b)=>F.chromaFast[b]-F.chromaFast[a]);
+  let gcount = 0;
+  for (const pc of order){
+    if (gcount >= 3) break; if (pc === melodyFloor && curNote) continue;
+    const v = F.chromaFast[pc]; if (v < 0.42 || lights < 0.05) continue; gcount++;
+    const y = floorY(G, pc), gx = G.bx + G.bw*(0.15 + ((pc*0.37)%0.6)), fh = G.fh;
+    g.fillStyle = `hsla(${hueOf(pc)},50%,75%,${0.35*v})`; person(gx, y + fh - 3, fh*0.6, { armL: 0.3, armR: -0.3, phase: T*2, step: 0.1 });
+    g.strokeStyle = `hsla(${hueOf(pc)},70%,75%,${0.5*v})`; g.lineWidth = 1.2;
+    for (let k = 0; k < 4; k++){ const r = ((T*0.8 + k/4) % 1); g.globalAlpha = 1 - r; g.beginPath(); g.arc(gx, y + fh*0.45, 6 + r*fh*1.4, -0.6, 0.6); g.stroke(); g.beginPath(); g.arc(gx, y + fh*0.45, 6 + r*fh*1.4, Math.PI-0.6, Math.PI+0.6); g.stroke(); }
+    g.globalAlpha = 1;
+  }
+
+  // ---- now line
+  const nx = xForTime(G, t);
+  const nl = g.createLinearGradient(nx - 10, 0, nx + 10, 0);
+  nl.addColorStop(0, 'rgba(255,230,190,0)'); nl.addColorStop(0.5, `rgba(255,230,190,${0.18 + 0.3*F.rmsS*8})`); nl.addColorStop(1, 'rgba(255,230,190,0)');
+  g.fillStyle = nl; g.fillRect(nx - 10, G.top, 20, G.base - G.top);
+  g.fillStyle = 'rgba(255,240,215,0.75)'; g.fillRect(nx - 0.5, G.top, 1, G.base - G.top);
+
+  // ---- the expectation shadow: opens the door half a beat early
+  const drawShadow = (s, linger) => {
+    const y = floorY(G, s.pc), fh = G.fh;
+    s.x = s.x || xForTime(G, s.expT);
+    const x = Math.max(G.bx + fh*0.3, Math.min(G.bx + G.bw - fh*0.3, s.x));
+    let open = 0, alpha = 1, inner = '#030205', fig = 'rgba(190,170,240,0.85)', slump = 0;
+    if (!linger){
+      if (s.state === 'waiting'){ open = 0; alpha = 0.5; fig = 'rgba(160,150,210,0.0)'; }
+      else { open = Math.min(1, (t - s.openT) / 0.15); inner = `rgba(255,220,160,${0.18 + 0.3*s.conf})`; }
+    } else {
+      const age = t - s.hitT; alpha = Math.max(0, 1 - age / (s.hit ? 1.1 : 3.6)); open = 1;
+      if (s.hit){ inner = `rgba(255,210,120,${0.6*alpha})`; fig = `rgba(255,225,150,${alpha})`; }
+      else { inner = `rgba(20,30,55,${0.9*alpha})`; fig = `rgba(130,160,220,${0.8*alpha})`; slump = Math.min(1, age*1.5); }
+    }
+    if (alpha <= 0) return false;
+    g.save(); g.globalAlpha = alpha;
+    const d = drawDoor(x, y, fh, open, inner, linger && !s.hit ? 'rgba(140,170,230,0.6)' : 'rgba(255,220,170,0.6)');
+    if (open > 0.3){
+      g.fillStyle = g.strokeStyle = fig; person(x, d.y0 + d.dh, d.dh*0.95, { armL: s.hit && linger ? -2.4 : 0.15, armR: s.hit && linger ? 2.4 : (linger ? -0.1 : -1.2), headDrop: slump, lean: linger && !s.hit ? -0.15*slump : 0.1 });
+      // spill of light onto the hallway floor
+      g.fillStyle = s.hit || !linger ? 'rgba(255,215,150,0.12)' : 'rgba(120,150,220,0.10)';
+      g.beginPath(); g.moveTo(x - d.dw/2, d.y0 + d.dh); g.lineTo(x + d.dw/2, d.y0 + d.dh); g.lineTo(x + d.dw*1.6, y + fh); g.lineTo(x - d.dw*1.6, y + fh); g.fill();
+    }
+    if (linger && !s.hit && s.actual != null && alpha > 0.3){ g.fillStyle = `rgba(160,185,240,${alpha})`; g.font = `italic ${Math.max(9, fh*0.26)}px Georgia`; g.textAlign = 'center';
+      g.fillText('expected ' + NOTE_NAMES[s.pc] + ', went to ' + NOTE_NAMES[((s.actual%12)+12)%12], x, d.y0 - 4); }
+    if (linger && !s.hit && s.actual == null && alpha > 0.3){ g.fillStyle = `rgba(160,185,240,${alpha})`; g.font = `italic ${Math.max(9, fh*0.26)}px Georgia`; g.textAlign = 'center'; g.fillText('nobody came', x, d.y0 - 4); }
+    g.restore(); return true;
+  };
+  for (let k = lingering.length - 1; k >= 0; k--){ if (!drawShadow(lingering[k], true)) lingering.splice(k, 1); }
+  if (shadow && shadow.state !== 'resolved' && !replay) drawShadow(shadow, false);
+
+  // ---- the melody resident walks the hallway at the now line
+  if (curNote){ resident.floor = melodyFloor; resident.vis += (1 - resident.vis)*0.2; resident.oct = (curNote.midi - 60)/24; }
+  else resident.vis += (0.25 - resident.vis)*0.05;
+  const ty = floorY(G, resident.floor) + G.fh - 3;
+  resident.y = resident.y ? resident.y + (ty - resident.y)*0.35 : ty;
+  resident.x = nx;
+  if (buffer){
+    const rh = G.fh*0.78;
+    const halo = g.createRadialGradient(resident.x, resident.y - rh*0.5, 0, resident.x, resident.y - rh*0.5, rh*1.3);
+    halo.addColorStop(0, `hsla(${hueOf(resident.floor)},90%,75%,${0.45*resident.vis})`); halo.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = halo; g.fillRect(resident.x - rh*1.3, resident.y - rh*1.8, rh*2.6, rh*2.6);
+    g.fillStyle = g.strokeStyle = `rgba(255,240,220,${0.35 + 0.65*resident.vis})`;
+    person(resident.x, resident.y, rh, { phase: T*9, step: curNote && playing ? 1 : 0.1 });
+  }
+
+  // ---- footsteps upstairs (onsets) and the dust they shake down
+  if (F.onset && playing && !replay){
+    const up = Math.min(FLOORS - 1, resident.floor + 1), y = floorY(G, up);
+    const heavy = (F.sub + F.bass) / (F.mid + F.high + 1e-6) > 1.5;
+    footprints.push({ x: nx + (footprints.length % 2 ? 6 : -6) + (Math.random()-0.5)*20, y: y + G.fh - 4, life: 1, s: F.onsetStr, heavy, floor: up });
+    for (let k = 0; k < 4 + F.onsetStr*10; k++) dust.push({ x: nx + (Math.random()-0.5)*G.fh, y: y + G.fh, vy: Math.random()*20, life: 1 });
+    for (let k = 0; k < 3; k++){ lampVel[resident.floor*3 + k] += (Math.random()-0.5) * (heavy ? 3 : 1.4) * (0.5 + F.onsetStr); }
+    if (footprints.length > 60) footprints.shift();
+  }
+  for (let k = footprints.length - 1; k >= 0; k--){
+    const f = footprints[k]; f.life -= dt*0.6; if (f.life <= 0){ footprints.splice(k,1); continue; }
+    g.fillStyle = `rgba(230,215,190,${0.55*f.life})`; g.beginPath(); g.ellipse(f.x, f.y, (f.heavy?5:3.5)*(0.7+f.s*0.6), 2, 0, 0, Math.PI*2); g.fill();
+    if (f.life > 0.85){ g.strokeStyle = `rgba(255,240,210,${(f.life-0.85)*4})`; g.beginPath(); g.arc(f.x, f.y + 3, 8 + (1-f.life)*60, 0.2, Math.PI - 0.2); g.stroke(); }
+  }
+  for (let k = dust.length - 1; k >= 0; k--){ const p = dust[k]; p.vy += 60*dt; p.y += p.vy*dt; p.life -= dt*0.8; if (p.life <= 0){ dust.splice(k,1); continue; }
+    g.fillStyle = `rgba(220,205,180,${0.5*p.life})`; g.fillRect(p.x, p.y, 1.4, 1.4); }
+  g.restore();
+
+  // surprise flash: the whole building flinches cold for a moment
+  if (surpriseFlash > 0){ g.fillStyle = `rgba(110,140,220,${surpriseFlash*0.07})`; g.fillRect(0,0,W,H); surpriseFlash = Math.max(0, surpriseFlash - dt*2); }
+
+  // ---- HUD
+  if (hud) drawHud(G, t);
+}
+
+const fluxTrail = new Float32Array(160); let ftI = 0;
+function drawHud(G, t){
+  fluxTrail[ftI++ % fluxTrail.length] = F.flux;
+  const x = 18, y0 = 22; let y = y0;
+  g.textAlign = 'left'; g.font = '12px Georgia';
+  const line = (s, col) => { g.fillStyle = col || 'rgba(225,215,195,0.75)'; g.fillText(s, x, y); y += 17; };
+  g.fillStyle = 'rgba(242,230,200,0.9)'; g.font = '15px Georgia'; g.fillText('Twelve Floors of a Single Line', x, y); y += 22; g.font = '12px Georgia';
+  line('lamps (implied harmony):  ' + F.chord);
+  line('resident on: ' + (curNote ? NOTE_NAMES[((curNote.midi%12)+12)%12] + Math.floor(curNote.midi/12 - 1) : 'resting') + (F.pitchHz ? `   ${F.pitchHz.toFixed(0)} Hz` : ''));
+  const sh = shadow && shadow.state !== 'resolved' ? shadow : null;
+  line('the shadow expects: ' + (sh ? `${NOTE_NAMES[sh.pc]}  (${Math.round(sh.conf*100)}% sure, ${sh.state === 'open' ? 'door open' : 'behind the door'})` : '-'), 'rgba(200,185,250,0.85)');
+  const tot = hits + misses;
+  line(`met at the door ${hits}  ·  empty doorways ${misses}` + (tot ? `  ·  ${Math.round(hits/tot*100)}% predictable` : ''), 'rgba(255,215,150,0.8)');
+  line(`beat ${(60/beatEMA).toFixed(0)} bpm  ·  centroid ${(F.centroid/1000).toFixed(2)} kHz  ·  rms ${F.rmsS.toFixed(3)}`);
+  // band bars
+  const bands = [['sub',F.sub*40],['bass',F.bass*30],['mid',F.mid*60],['high',F.high*200]];
+  bands.forEach(([n,v],i)=>{ g.fillStyle = 'rgba(225,215,195,0.5)'; g.fillText(n, x + i*58, y + 10); g.fillStyle = `hsla(${30+i*50},60%,60%,0.7)`; g.fillRect(x + i*58 + 30, y + 10, 4, -Math.min(24, v*24)); });
+  y += 22;
+  // flux sparkline
+  g.strokeStyle = 'rgba(255,220,170,0.45)'; g.beginPath();
+  let mx = 1e-6; for (const v of fluxTrail) mx = Math.max(mx, v);
+  for (let i = 0; i < fluxTrail.length; i++){ const v = fluxTrail[(ftI + i) % fluxTrail.length]; const px = x + i*1.2, py = y + 20 - v/mx*20; i ? g.lineTo(px, py) : g.moveTo(px, py); }
+  g.stroke(); y += 30;
+  if (lights < 0.25 && buffer){ g.fillStyle = 'rgba(200,200,230,0.6)'; g.font = 'italic 12px Georgia'; g.fillText('lights out. this is what everyone does when the song stops.', x, y); }
+  if (!buffer){ g.fillStyle = 'rgba(230,220,200,0.6)'; g.font = 'italic 13px Georgia'; g.textAlign = 'center'; g.fillText('the building is vacant: drop an audio file, or press Demo', W/2, G.base + 30); }
+}
+
+// ---------------------------------------------------------------- input
+bPlay.onclick = () => { ensureCtx(); if (!buffer) { makeDemo(); return; } toggle(); };
+bOpen.onclick = () => fileIn.click();
+bDemo.onclick = () => makeDemo();
+fileIn.onchange = async () => { const f = fileIn.files[0]; if (!f) return; ensureCtx(); trackName = f.name; await loadArrayBuffer(await f.arrayBuffer(), f.name); fileIn.value = ''; };
+let seekDragging = false;
+seek.addEventListener('input', () => { seekDragging = true; });
+seek.addEventListener('change', () => { seekDragging = false; if (buffer){ cancelReplay(); seekTo(seek.value/1000*duration()); } });
+addEventListener('dragover', e => { e.preventDefault(); dropEl.style.display = 'flex'; });
+addEventListener('dragleave', e => { if (e.relatedTarget === null) dropEl.style.display = 'none'; });
+addEventListener('drop', async e => { e.preventDefault(); dropEl.style.display = 'none'; const f = e.dataTransfer.files && e.dataTransfer.files[0]; if (!f) return; ensureCtx(); trackName = f.name; await loadArrayBuffer(await f.arrayBuffer(), f.name); });
+cv.addEventListener('click', e => {
+  dismissOverlay();
+  const G = geo(); if (e.clientX < G.bx - 40 || e.clientX > G.bx + G.bw + 60) return;
+  const i = Math.floor((G.base - e.clientY) / G.fh); if (i < 0 || i >= FLOORS) return;
+  if (replay && replay.pc === i) cancelReplay(); else startReplay(i);
+});
+cv.addEventListener('mousemove', e => { const G = geo(); const i = Math.floor((G.base - e.clientY) / G.fh); cv.style.cursor = (i >= 0 && i < FLOORS && e.clientX > G.bx - 40 && e.clientX < G.bx + G.bw + 60 && buffer) ? 'pointer' : 'default'; });
+const FLOOR_KEYS = ['1','2','3','4','5','6','7','8','9','0','-','='];
+addEventListener('keydown', e => {
+  if (e.target && e.target.tagName === 'INPUT' && e.target.type !== 'range') return;
+  const k = e.key;
+  if (k === ' '){ e.preventDefault(); ensureCtx(); if (!buffer) makeDemo(); else toggle(); }
+  else if (k === 'ArrowRight'){ e.preventDefault(); cancelReplay(); seekTo(tNow() + 5); }
+  else if (k === 'ArrowLeft'){ e.preventDefault(); cancelReplay(); seekTo(tNow() - 5); }
+  else if (k === 'd' || k === 'D') makeDemo();
+  else if (k === 'o' || k === 'O') fileIn.click();
+  else if (k === 'h' || k === 'H') hud = !hud;
+  else if (k === 'f' || k === 'F'){ if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(()=>{}); else document.exitFullscreen().catch(()=>{}); }
+  else if (k === 'Escape') cancelReplay();
+  else if (FLOOR_KEYS.includes(k)) startReplay(FLOOR_KEYS.indexOf(k));
+  dismissOverlay();
+});
+
+resetTracking(true);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

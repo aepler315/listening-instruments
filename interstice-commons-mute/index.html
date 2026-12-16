@@ -1,0 +1,659 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Interstice Commons</title>
+<style>
+  html,body{margin:0;height:100%;background:#05060a;overflow:hidden;font-family:"Iowan Old Style","Palatino Linotype",Georgia,serif;color:#d9cfb8}
+  canvas#c{position:fixed;inset:0;width:100%;height:100%;display:block;cursor:default}
+  #intro{position:fixed;left:0;right:0;top:9vh;text-align:center;pointer-events:none;transition:opacity 2.4s ease}
+  #intro h1{font-weight:400;letter-spacing:.32em;font-size:clamp(22px,3.4vw,44px);margin:0;color:#f0e2bd;text-shadow:0 0 24px rgba(240,200,120,.35)}
+  #intro p{margin:.9em 0 0;font-style:italic;opacity:.75;font-size:clamp(12px,1.3vw,16px)}
+  #bar{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);display:flex;gap:10px;align-items:center;padding:8px 14px;border-radius:22px;background:rgba(14,14,20,.62);border:1px solid rgba(220,190,130,.14);backdrop-filter:blur(6px);transition:opacity .8s}
+  #bar button,#bar label{background:none;border:1px solid rgba(220,190,130,.25);color:#e6d7b2;border-radius:14px;padding:5px 12px;font:inherit;font-size:13px;cursor:pointer}
+  #bar button:hover,#bar label:hover{background:rgba(220,190,130,.1)}
+  #seek{width:min(38vw,420px);accent-color:#c9a45c}
+  #time{font-size:12px;min-width:86px;text-align:center;opacity:.8;font-variant-numeric:tabular-nums}
+  #file{display:none}
+  #help{position:fixed;right:16px;top:14px;font-size:11px;line-height:1.6;opacity:.38;text-align:right;pointer-events:none}
+  #drop{position:fixed;inset:0;display:none;align-items:center;justify-content:center;font-size:22px;letter-spacing:.2em;background:rgba(10,8,4,.7);border:2px dashed rgba(220,180,110,.4);pointer-events:none}
+  #msg{position:fixed;left:16px;top:14px;font-size:12px;opacity:.55;pointer-events:none;max-width:40vw}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="intro"><h1>THE INTERSTICE COMMONS</h1><p>Seven lives, no light of their own. Drop a song or press Demo, then click a life to silence it.</p></div>
+<div id="help">space play/pause &middot; &larr;/&rarr; seek 5s &middot; 1&ndash;7 mute a life<br>D demo &middot; O open file &middot; 0 unmute all &middot; X clear inherited cloth</div>
+<div id="msg"></div>
+<div id="drop">LET IT FALL INTO THE WELL</div>
+<div id="bar">
+  <button id="play">Play</button>
+  <input id="seek" type="range" min="0" max="1000" value="0">
+  <span id="time">0:00 / 0:00</span>
+  <label for="file">Open</label><input id="file" type="file" accept="audio/*,.flac,.mp3,.wav,.ogg,.m4a">
+  <button id="demo">Demo</button>
+</div>
+<script>
+'use strict';
+// ---------------------------------------------------------------- setup
+const cv = document.getElementById('c');
+const g = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1, S = 1;
+function resize(){
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.floor(W*DPR); cv.height = Math.floor(H*DPR);
+  g.setTransform(DPR,0,0,DPR,0,0);
+  S = Math.min(W,H)/900;
+}
+window.addEventListener('resize', resize); resize();
+
+const $ = id => document.getElementById(id);
+const msgEl = $('msg');
+function say(t){ msgEl.textContent = t; }
+const clamp = (x,a,b)=> x<a?a:(x>b?b:x);
+const lerp = (a,b,t)=> a+(b-a)*t;
+const FFT = 8192;
+
+// ---------------------------------------------------------------- lives
+// band: analysis band; mute: band notched when clicked
+const LIVES = [
+  {name:'Tide',        lo:30,   hi:90,    mlo:28,  mhi:95,    hue:210, kind:'band'},
+  {name:'Mason',       lo:90,   hi:250,   mlo:90,  mhi:250,   hue:28,  kind:'band'},
+  {name:'Walker',      lo:250,  hi:800,   mlo:250, mhi:800,   hue:95,  kind:'band'},
+  {name:'Breath',      lo:2000, hi:8000,  mlo:2000,mhi:8000,  hue:180, kind:'breath'},
+  {name:'Flicker',     lo:5000, hi:16000, mlo:5000,mhi:16000, hue:300, kind:'flux'},
+  {name:'Storyteller', lo:300,  hi:2000,  mlo:300, mhi:2000,  hue:45,  kind:'peak'},
+  {name:'Archivist',   lo:1200, hi:4000,  mlo:1200,mhi:4000,  hue:260, kind:'decay'}
+];
+const lives = LIVES.map((L,i)=>({
+  ...L, i, x:0, y:0, vx:0, vy:0, energy:0, raw:0, max:1e-6, midi:60, pitchOk:false,
+  prevBand:0, flux:0, fluxAvg:0, lastOnset:-10, onsetFlash:0, pan:0, muted:false,
+  shiver:0, hover:0, filters:[]
+}));
+function placeHome(){
+  const cx=W/2, cy=H*0.47, R=Math.min(W,H)*0.3;
+  lives.forEach((l,i)=>{ const a=-Math.PI/2+i/7*Math.PI*2; l.x=cx+Math.cos(a)*R; l.y=cy+Math.sin(a)*R; l.vx=l.vy=0; });
+}
+placeHome();
+
+// Plomp-Levelt style roughness per interval class (0..11 semitones, folded)
+const PL = [0.00, 1.00, 0.72, 0.42, 0.36, 0.10, 0.92, 0.06, 0.40, 0.33, 0.58, 0.95];
+
+const bridges = [];
+for(let a=0;a<7;a++) for(let b=a+1;b<7;b++) bridges.push({a,b,tension:0.3,thick:0,calm:0,snapped:true,wasSnapped:true,phase:Math.random()*99,restore:0,interval:0});
+
+// ---------------------------------------------------------------- audio
+let ac=null, master, analyser, splitter, aL, aR;
+let buffer=null, src=null, playing=false, startAt=0, offset=0, trackName='';
+let fbuf, fbufL, fbufR, tbuf, prevMag, mag, magL, magR;
+function ensureAudio(){
+  if(ac){ if(ac.state==="suspended") ac.resume(); return; }
+  ac = new (window.AudioContext||window.webkitAudioContext)();
+  master = ac.createGain();
+  // build notch chains: 3 biquads per life, transparent (peaking 0dB) until muted
+  let node = null; const first = [];
+  lives.forEach(l=>{
+    for(let k=1;k<=3;k++){
+      const f = ac.createBiquadFilter();
+      f.type='peaking'; f.gain.value=0;
+      const fc = l.mlo*Math.pow(l.mhi/l.mlo,k/4);
+      f.frequency.value = fc; f.Q.value = 1.4;
+      l.filters.push(f);
+      if(node) node.connect(f); else first.push(f);
+      node = f;
+    }
+  });
+  window._chainIn = first[0];
+  node.connect(master);
+  master.connect(ac.destination);
+  analyser = ac.createAnalyser(); analyser.fftSize=FFT; analyser.smoothingTimeConstant=0.35;
+  analyser.minDecibels=-110; analyser.maxDecibels=-10;
+  master.connect(analyser);
+  splitter = ac.createChannelSplitter(2);
+  master.connect(splitter);
+  aL = ac.createAnalyser(); aR = ac.createAnalyser();
+  [aL,aR].forEach(a=>{a.fftSize=2048; a.smoothingTimeConstant=0.6;});
+  splitter.connect(aL,0); splitter.connect(aR,1);
+  fbuf = new Float32Array(FFT/2); tbuf = new Float32Array(FFT);
+  mag = new Float32Array(FFT/2); prevMag = new Float32Array(FFT/2);
+  fbufL = new Float32Array(1024); fbufR = new Float32Array(1024);
+  magL = new Float32Array(1024); magR = new Float32Array(1024);
+}
+function applyMute(l){
+  if(!ac) return;
+  const t = ac.currentTime;
+  l.filters.forEach(f=>{
+    if(l.muted){ f.type='notch'; f.Q.setTargetAtTime(1.1,t,0.01); }
+    else { f.type='peaking'; f.gain.value=0; }
+  });
+}
+function toggleMute(i){
+  const l = lives[i]; l.muted=!l.muted; applyMute(l);
+  say(l.muted ? l.name+' falls silent.' : l.name+' returns to the commons.');
+}
+
+function curTime(){ return playing ? (ac.currentTime-startAt) : offset; }
+function startPlay(at){
+  if(!buffer) return;
+  ensureAudio(); if(ac.state==='suspended') ac.resume();
+  stopSrc();
+  src = ac.createBufferSource(); src.buffer = buffer; src.connect(window._chainIn);
+  offset = clamp(at,0,buffer.duration-0.01);
+  src.start(0, offset); startAt = ac.currentTime - offset; playing = true;
+  const me = src;
+  src.onended = ()=>{ if(src===me && playing && curTime()>=buffer.duration-0.05){ playing=false; offset=0; $('play').textContent='Play'; commitCloth(); } };
+  $('play').textContent='Pause';
+}
+function stopSrc(){ if(src){ try{src.onended=null; src.stop();}catch(e){} src.disconnect(); src=null; } }
+function pause(){ if(!playing) return; offset=curTime(); stopSrc(); playing=false; $('play').textContent='Play'; }
+function togglePlay(){ if(!buffer){ loadDemo(); return; } if(playing) pause(); else startPlay(offset); }
+function seekTo(t){ if(!buffer) return; if(playing) startPlay(t); else offset=clamp(t,0,buffer.duration); }
+
+async function loadFile(file){
+  ensureAudio(); say('Decoding '+file.name+' ...');
+  try{
+    const ab = await file.arrayBuffer();
+    const b = await ac.decodeAudioData(ab);
+    newSong(b, file.name);
+  }catch(e){ say('Could not decode that file.'); }
+}
+function newSong(b,name){
+  commitCloth();
+  pause(); buffer=b; trackName=name; offset=0;
+  say(name + ' — the commons gathers over the inherited cloth.');
+  startPlay(0); hideIntroSoon();
+}
+
+// ---------------------------------------------------------------- demo synthesis (offline, ~60 s)
+async function loadDemo(){
+  ensureAudio(); say('Composing the demo ...');
+  const sr=44100, dur=60;
+  const oc = new OfflineAudioContext(2, sr*dur, sr);
+  const out = oc.createGain(); out.gain.value=0.8; out.connect(oc.destination);
+  const verbIn = oc.createGain(); verbIn.gain.value=0.25;
+  // simple feedback delay "room" for decay (Archivist)
+  const d1=oc.createDelay(1), fb=oc.createGain(), lp=oc.createBiquadFilter();
+  d1.delayTime.value=0.23; fb.gain.value=0.42; lp.type='lowpass'; lp.frequency.value=3000;
+  verbIn.connect(d1); d1.connect(lp); lp.connect(fb); fb.connect(d1); lp.connect(out);
+  const noise = oc.createBuffer(1, sr, sr); const nd=noise.getChannelData(0);
+  for(let i=0;i<nd.length;i++) nd[i]=Math.random()*2-1;
+  const mtof = m=>440*Math.pow(2,(m-69)/12);
+  function panned(p){ const pn=oc.createStereoPanner(); pn.pan.value=p; pn.connect(out); pn.connect(verbIn); return pn; }
+  function tone(type,m,t0,len,vol,p,att=0.01,rel=0.2,cut=0){
+    if(t0>=dur) return;
+    const o=oc.createOscillator(); o.type=type; o.frequency.value=mtof(m);
+    const gn=oc.createGain(); gn.gain.setValueAtTime(0,t0);
+    gn.gain.linearRampToValueAtTime(vol,t0+att);
+    gn.gain.setValueAtTime(vol,t0+Math.max(att,len-rel));
+    gn.gain.linearRampToValueAtTime(0,t0+len);
+    let last=gn;
+    if(cut){ const f=oc.createBiquadFilter(); f.type='lowpass'; f.frequency.value=cut; o.connect(f); f.connect(gn);} else o.connect(gn);
+    last.connect(panned(p)); o.start(t0); o.stop(t0+len+0.05);
+  }
+  function kick(t){ const o=oc.createOscillator(); o.frequency.setValueAtTime(120,t); o.frequency.exponentialRampToValueAtTime(42,t+0.15);
+    const gn=oc.createGain(); gn.gain.setValueAtTime(0.9,t); gn.gain.exponentialRampToValueAtTime(0.001,t+0.35);
+    o.connect(gn); gn.connect(panned(0)); o.start(t); o.stop(t+0.4); }
+  function hat(t,v,p){ const s=oc.createBufferSource(); s.buffer=noise; const f=oc.createBiquadFilter(); f.type='highpass'; f.frequency.value=7000;
+    const gn=oc.createGain(); gn.gain.setValueAtTime(v,t); gn.gain.exponentialRampToValueAtTime(0.001,t+0.06);
+    s.connect(f); f.connect(gn); gn.connect(panned(p)); s.start(t, Math.random()*0.5, 0.1); }
+  function snare(t){ const s=oc.createBufferSource(); s.buffer=noise; const f=oc.createBiquadFilter(); f.type='bandpass'; f.frequency.value=2500; f.Q.value=0.7;
+    const gn=oc.createGain(); gn.gain.setValueAtTime(0.5,t); gn.gain.exponentialRampToValueAtTime(0.001,t+0.2);
+    s.connect(f); f.connect(gn); gn.connect(panned(0.1)); s.start(t, Math.random()*0.5, 0.25);
+    tone('triangle',55+12,t,0.08,0.2,0.1,0.002,0.06); }
+  function breath(t,len,v){ const s=oc.createBufferSource(); s.buffer=noise; s.loop=true; const f=oc.createBiquadFilter(); f.type='bandpass'; f.frequency.value=4500; f.Q.value=0.5;
+    const gn=oc.createGain(); gn.gain.setValueAtTime(0,t); gn.gain.linearRampToValueAtTime(v,t+len*0.5); gn.gain.linearRampToValueAtTime(0,t+len);
+    s.connect(f); f.connect(gn); gn.connect(panned(-0.4)); s.start(t); s.stop(t+len); }
+
+  const B = 60/96; // beat
+  // sections: 0-8 intro, 8-30 body, 30-38 dissonance, 38-46 resolution, 46-49 silence, 49-60 reprise
+  const prog = [[48,[60,64,67]],[45,[57,60,64]],[41,[57,60,65]],[43,[55,59,62]]]; // C Am F G
+  const diss = [[42,[60,61,66]],[42,[59,60,65]],[43,[61,62,67]],[44,[60,63,66]]]; // tritone bass, clusters
+  const motif = [0,4,7,9,7,4,2,0]; // in C, offsets from 72
+  for(let bar=0; bar*4*B<dur; bar++){
+    const t=bar*4*B;
+    if(t>=46 && t<49) continue;           // the silence
+    const inDiss = t>=30 && t<38, inRes = t>=38 && t<46, reprise = t>=49;
+    const ch = (inDiss?diss:prog)[bar%4];
+    const bassM = inRes ? 36 : ch[0]-12;
+    const bv = t<8?0.35:0.5;
+    // Tide (sub) + Mason (bass)
+    tone('sine', bassM, t, 4*B*0.98, bv, 0, 0.02, 0.3);
+    tone('triangle', bassM+12, t, 2*B, 0.22, 0, 0.01, 0.2);
+    tone('triangle', bassM+12+(inDiss?6:7), t+2*B, 2*B, 0.18, 0, 0.01, 0.2);
+    // chords (Walker)
+    const chord = inRes ? [60,64,67,72] : ch[1];
+    chord.forEach((m,k)=> tone('sawtooth', m, t, 4*B, reprise?0.035:0.05, (k-1)*0.35, 0.3, 0.6, inDiss?2600:1400));
+    if(t>=8 && !reprise || (reprise && bar%2===0)) breath(t,4*B,0.06);
+    // percussion
+    if(t>=8 && t<46){
+      for(let bt=0;bt<4;bt++){ const tb=t+bt*B;
+        if(bt===0||bt===2) kick(tb);
+        if(bt===1||bt===3) snare(tb);
+        hat(tb,0.12,0.5); hat(tb+B/2,0.07,-0.5);
+        if(inDiss){ hat(tb+B/4,0.09,0.8); hat(tb+3*B/4,0.09,-0.8); }
+      }
+    } else if(reprise){ for(let bt=0;bt<4;bt++) hat(t+bt*B,0.05,0.3); }
+    // melody motif (Storyteller), varies
+    if(t>=8){
+      const variant = Math.floor((t-8)/(8*B))%3;
+      for(let n=0;n<8;n++){
+        let m = 72 + motif[ variant===1 ? 7-n : n ];
+        if(variant===2) m += (n%2? 2 : 0);
+        if(inDiss) m += (n%2 ? 1 : 6);           // semitone / tritone rubs
+        if(inRes) m = 72 + [0,4,7,12,7,4,7,0][n];  // resolved, bright
+        if(reprise) m = 72 + [7,4,2,0,2,4,2,0][n];
+        const tn = t + n*B/2;
+        tone('square', m, tn, B/2*0.9, reprise?0.05:0.07, 0.25*Math.sin(n), 0.005, 0.08, 3200);
+        if(inDiss && n%2===0) tone('square', m+1, tn, B/2*0.9, 0.05, -0.5, 0.005, 0.08, 3200);
+      }
+    }
+  }
+  // final tonic
+  tone('sine', 36, 57, 3, 0.5, 0, 0.05, 2.5); tone('triangle', 60, 57, 3, 0.08, -0.3, 0.05, 2.5); tone('triangle', 64, 57, 3, 0.08, 0.3, 0.05, 2.5);
+  const b = await oc.startRendering();
+  newSong(b, 'Demo: a small society in C');
+}
+
+// ---------------------------------------------------------------- analysis
+const F = { rms:0, flux:0, fluxAvg:0, onset:false, centroid:0, chroma:new Float32Array(12), dom:60, bands:{sub:0,bass:0,mid:0,high:0}, lastOnset:-10, onsetE:0, decay:0.5 };
+let binHz = 44100/FFT;
+function hzToBin(f){ return clamp(Math.round(f/binHz),1,FFT/2-1); }
+function analyse(now, dt){
+  if(!ac || !playing){
+    lives.forEach(l=>{ l.energy*=0.95; l.raw*=0.95; });
+    F.rms*=0.95; F.flux*=0.9; return;
+  }
+  binHz = ac.sampleRate/FFT;
+  analyser.getFloatFrequencyData(fbuf);
+  analyser.getFloatTimeDomainData(tbuf);
+  aL.getFloatFrequencyData(fbufL); aR.getFloatFrequencyData(fbufR);
+  const N=FFT/2;
+  let flux=0, cen=0, tot=0;
+  for(let i=0;i<N;i++){
+    const m = Math.pow(10, fbuf[i]/20); mag[i]=m;
+    const d = m-prevMag[i]; if(d>0) flux+=d;
+    cen += m*i*binHz; tot += m;
+  }
+  for(let i=0;i<1024;i++){ magL[i]=Math.pow(10,fbufL[i]/20); magR[i]=Math.pow(10,fbufR[i]/20); }
+  let s=0; for(let i=0;i<FFT;i++) s+=tbuf[i]*tbuf[i]; F.rms = Math.sqrt(s/FFT);
+  F.centroid = tot>0? cen/tot : 0;
+  F.flux = flux; F.fluxAvg = lerp(F.fluxAvg, flux, 0.05);
+  F.onset = flux > F.fluxAvg*1.6 + 0.02 && now-F.lastOnset>0.09;
+  if(F.onset){ F.lastOnset=now; F.onsetE=F.rms+1e-6; }
+  // Archivist decay ratio: energy 120-400ms after onset relative to energy at onset
+  const since = now-F.lastOnset;
+  if(since>0.12 && since<0.6) F.decay = lerp(F.decay, clamp(F.rms/F.onsetE,0,1.2), 0.15);
+  const band = (lo,hi)=>{ let a=0; const i0=hzToBin(lo), i1=hzToBin(hi); for(let i=i0;i<=i1;i++) a+=mag[i]; return a/(i1-i0+1); };
+  F.bands.sub=band(20,60); F.bands.bass=band(60,250); F.bands.mid=band(250,2000); F.bands.high=band(2000,12000);
+  // chroma
+  F.chroma.fill(0);
+  for(let i=hzToBin(55);i<hzToBin(5000);i++){ const f=i*binHz; const pc=((Math.round(69+12*Math.log2(f/440))%12)+12)%12; F.chroma[pc]+=mag[i]*mag[i]; }
+  let cm=0, ci=0; for(let k=0;k<12;k++) if(F.chroma[k]>cm){cm=F.chroma[k];ci=k;}
+  let pk=0, pi=1; for(let i=hzToBin(60);i<hzToBin(2000);i++) if(mag[i]>pk){pk=mag[i];pi=i;}
+  F.dom = 69+12*Math.log2(pi*binHz/440);
+  F.domPc = ci;
+
+  const lbHz = ac.sampleRate/2048;
+  const ema1 = 1-Math.exp(-dt/1.0);
+  lives.forEach(l=>{
+    const i0=hzToBin(l.lo), i1=hzToBin(Math.min(l.hi, ac.sampleRate/2-100));
+    let sum=0, pmax=0, pbin=i0, bflux=0;
+    for(let i=i0;i<=i1;i++){ const m=mag[i]; sum+=m; if(m>pmax){pmax=m;pbin=i;} const d=m-prevMag[i]; if(d>0) bflux+=d; }
+    const mean = sum/(i1-i0+1);
+    let raw;
+    switch(l.kind){
+      case 'breath': raw = lerp(l.raw, mean, ema1); break;              // 1s EMA of 2-8k
+      case 'flux':   raw = bflux/(i1-i0+1)*6; break;                    // flux above 5k
+      case 'peak':   raw = pmax*0.25; break;                            // storyteller peak
+      case 'decay':  raw = mean * (0.3 + F.decay); break;               // archivist: decay ratio x room energy
+      default:       raw = mean;
+    }
+    l.raw = raw;
+    l.max = Math.max(raw, l.max*0.9993, 1e-5);
+    const norm = clamp(raw/l.max,0,1);
+    // gate: notched bands collapse; normaliser decays slowly so absence stays absent
+    const target = l.muted ? 0 : Math.pow(norm,0.8)*clamp(raw/1e-4,0,1);
+    l.energy = lerp(l.energy, target, 0.25);
+    // pitch
+    if(pmax>1e-4){ const m = 69+12*Math.log2((pbin*binHz)/440); l.midi = lerp(l.midi, m, 0.3); l.pitchOk=true; }
+    // onsets per band
+    l.flux = bflux; const fa = l.fluxAvg; l.fluxAvg = lerp(fa, bflux, 0.06);
+    if(!l.muted && bflux > fa*1.8 + 1e-4 && now-l.lastOnset>0.1 && l.energy>0.15){
+      // friction: neighbours whose last onset is offset >80ms (but recent) spark
+      lives.forEach(o=>{ if(o===l||o.muted) return; const off=now-o.lastOnset; if(off>0.08 && off<0.4){ const br=bridgeOf(l.i,o.i); if(br && !br.snapped) sparkBridge(br, 3+Math.round(br.tension*10)); } });
+      l.lastOnset=now; l.onsetFlash=1;
+    }
+    // stereo position from per-band L/R
+    const j0=clamp(Math.round(l.lo/lbHz),1,1023), j1=clamp(Math.round(l.hi/lbHz),j0,1023);
+    let el=0, er=0; for(let j=j0;j<=j1;j++){ el+=magL[j]; er+=magR[j]; }
+    const pan = (er-el)/(er+el+1e-9);
+    l.pan = lerp(l.pan, clamp(pan*2.5,-1,1), 0.05);
+  });
+  const t=prevMag; prevMag=mag; mag=t;
+}
+function bridgeOf(a,b){ if(a>b){const t=a;a=b;b=t;} return bridges.find(x=>x.a===a&&x.b===b); }
+
+// ---------------------------------------------------------------- cloth (inheritance)
+const CLOTH=512;
+const cloth = document.createElement('canvas'); cloth.width=cloth.height=CLOTH;
+const cg = cloth.getContext('2d');
+const inherited = document.createElement('canvas'); inherited.width=inherited.height=CLOTH;
+const ig = inherited.getContext('2d');
+let inheritedLoaded=false, ribbonCount=0, unravel=0, lastSave=0;
+const unravelSeeds = Array.from({length:CLOTH/2},()=>Math.random());
+const KEY='interstice-commons-cloth';
+try{
+  const d = localStorage.getItem(KEY);
+  if(d){ const im=new Image(); im.onload=()=>{ ig.drawImage(im,0,0,CLOTH,CLOTH); inheritedLoaded=true; }; im.src=d; }
+}catch(e){}
+function lifeColor(l,a,light=60){ return `hsla(${l.hue},70%,${light}%,${a})`; }
+function weaveRibbon(br){
+  const A=lives[br.a], Bl=lives[br.b];
+  ribbonCount++;
+  const ang = ((br.a*7+br.b)*0.6180339)%1 * Math.PI;
+  const off = ((ribbonCount*37)%CLOTH) - CLOTH/2;
+  cg.save(); cg.translate(CLOTH/2,CLOTH/2); cg.rotate(ang);
+  const w = 4+br.thick*10;
+  for(let k=0;k<2;k++){
+    cg.beginPath();
+    for(let x=-CLOTH;x<=CLOTH;x+=8){
+      const y = off + Math.sin(x*0.05+ribbonCount)*w*0.6 + (k?w*0.5:0);
+      if(x===-CLOTH) cg.moveTo(x,y); else cg.lineTo(x,y);
+    }
+    cg.strokeStyle = lifeColor(k?Bl:A, 0.55, 58); cg.lineWidth = w*0.55;
+    cg.setLineDash(k?[10,6]:[]); cg.stroke();
+  }
+  cg.setLineDash([]); cg.restore();
+  const now=performance.now();
+  if(now-lastSave>3000){ lastSave=now; saveCloth(); }
+}
+function mergedCloth(){
+  const m=document.createElement('canvas'); m.width=m.height=CLOTH; const mg=m.getContext('2d');
+  mg.globalAlpha=0.7; mg.drawImage(inherited,0,0); mg.globalAlpha=1; mg.drawImage(cloth,0,0); return m;
+}
+function saveCloth(){ if(ribbonCount===0) return; try{ localStorage.setItem(KEY, mergedCloth().toDataURL('image/png')); }catch(e){} }
+function commitCloth(){
+  // the song's cloth becomes the inheritance of the next song
+  if(ribbonCount===0) return;
+  const m=mergedCloth(); ig.clearRect(0,0,CLOTH,CLOTH); ig.drawImage(m,0,0); inheritedLoaded=true;
+  cg.clearRect(0,0,CLOTH,CLOTH); ribbonCount=0;
+  try{ localStorage.setItem(KEY, inherited.toDataURL('image/png')); }catch(e){}
+}
+function clearInheritance(){ ig.clearRect(0,0,CLOTH,CLOTH); cg.clearRect(0,0,CLOTH,CLOTH); ribbonCount=0; inheritedLoaded=false; try{localStorage.removeItem(KEY);}catch(e){} say('The inheritance is cleared.'); }
+
+// ---------------------------------------------------------------- particles
+const sparks=[], ribbons=[], strands=[], dust=[];
+for(let i=0;i<140;i++) dust.push({x:Math.random(),y:Math.random(),z:Math.random(),p:Math.random()*6});
+function midOf(br){ const A=lives[br.a],B=lives[br.b]; return [(A.x+B.x)/2,(A.y+B.y)/2+sagOf(br,A,B)*0.5]; }
+function sagOf(br,A,B){ const d=Math.hypot(B.x-A.x,B.y-A.y); return d*0.18*(1-br.thick)*(1-0.5*br.tension); }
+function sparkBridge(br,n){
+  const A=lives[br.a],B=lives[br.b];
+  for(let i=0;i<n;i++){
+    const t=Math.random(); const [mx,my]=[lerp(A.x,B.x,t), lerp(A.y,B.y,t)+sagOf(br,A,B)*4*t*(1-t)];
+    const a=Math.random()*Math.PI*2, v=(1+Math.random()*3)*S*2;
+    sparks.push({x:mx,y:my,vx:Math.cos(a)*v,vy:Math.sin(a)*v-1,life:1,hue:lerp(45,0,br.tension)});
+  }
+  if(sparks.length>600) sparks.splice(0,sparks.length-600);
+}
+function snapBridge(br){
+  const A=lives[br.a],B=lives[br.b];
+  [[A,B],[B,A]].forEach(([P,Q])=>{
+    strands.push({ax:P,len:Math.hypot(Q.x-P.x,Q.y-P.y)*0.5,ang:Math.atan2(Q.y-P.y,Q.x-P.x),av:0,life:1,col:br.tension});
+  });
+  sparkBridge(br,8);
+}
+
+// ---------------------------------------------------------------- physics
+function well(){ return {x:W/2, y:H*0.47, r:Math.max(46, Math.min(W,H)*0.11)}; }
+function step(dt, now){
+  const Wl = well();
+  const tide = lives[0];
+  // bridges
+  bridges.forEach(br=>{
+    const A=lives[br.a], B=lives[br.b];
+    if(A.pitchOk && B.pitchOk){
+      const iv = ((Math.round(Math.abs(A.midi-B.midi))%12)+12)%12;
+      br.interval = iv;
+      br.tension = lerp(br.tension, PL[iv], 0.06);
+    }
+    br.thick = lerp(br.thick, Math.min(A.energy,B.energy), 0.2);
+    const snapped = A.muted || B.muted || br.thick<0.05;
+    if(snapped && !br.snapped && br.thick>-1){ if(A.muted||B.muted||br.wasStrong) snapBridge(br); }
+    if(!snapped && br.snapped) br.restore=1;
+    br.snapped = snapped; br.wasStrong = br.thick>0.2;
+    br.restore = Math.max(0, br.restore-dt*1.5);
+    // inheritance: calm, strong bridges drop ribbons
+    if(!snapped && br.tension<0.2 && br.thick>0.12){
+      br.calm += dt;
+      if(br.calm>4){ br.calm=0; const [mx,my]=midOf(br); ribbons.push({x:mx,y:my,br,t:0,sx:mx,sy:my}); }
+    } else br.calm = Math.max(0, br.calm-dt*2);
+    if(!snapped){
+      const dx=B.x-A.x, dy=B.y-A.y, d=Math.hypot(dx,dy)+1e-3;
+      const rest = (80+300*br.tension)*S;
+      const k = 0.0009*(0.3+br.thick*2.2);
+      const f = (d-rest)*k;
+      A.vx+=dx/d*f; A.vy+=dy/d*f; B.vx-=dx/d*f; B.vy-=dy/d*f;
+      // jitter = tension * flux: dissonant lives shiver
+      const jit = br.tension*clamp(F.flux*0.8,0,3)*br.thick*S*2.2;
+      if(jit>0.01){ A.vx+=(Math.random()-0.5)*jit; A.vy+=(Math.random()-0.5)*jit; B.vx+=(Math.random()-0.5)*jit; B.vy+=(Math.random()-0.5)*jit;
+        A.shiver=Math.max(A.shiver,br.tension*br.thick); B.shiver=Math.max(B.shiver,br.tension*br.thick); }
+      if(br.tension>0.6 && br.thick>0.25 && Math.random()<br.tension*br.thick*0.08) sparkBridge(br,1);
+    }
+  });
+  // center of gravity: the Tide (bass) holds the commons together
+  const grav = tide.muted ? 0.0 : (0.12 + tide.energy*1.4);
+  lives.forEach((l,i)=>{
+    const dx=Wl.x-l.x, dy=Wl.y-l.y, d=Math.hypot(dx,dy)+1e-3;
+    const minR = Wl.r*1.6;
+    if(d>minR){ const f=grav*0.00045*(d-minR); l.vx+=dx/d*f; l.vy+=dy/d*f; }
+    else { const f=(minR-d)*0.01; l.vx-=dx/d*f; l.vy-=dy/d*f; }
+    // repulsion
+    for(let j=i+1;j<7;j++){ const o=lives[j]; const ex=o.x-l.x, ey=o.y-l.y; const e2=ex*ex+ey*ey+100; const e=Math.sqrt(e2);
+      const f = 2200*S*S/e2; l.vx-=ex/e*f; l.vy-=ey/e*f; o.vx+=ex/e*f; o.vy+=ey/e*f; }
+    // stereo: per-band L/R pulls x
+    if(!l.muted){ const tx=Wl.x+l.pan*W*0.3; l.vx += (tx-l.x)*0.0006*(0.3+l.energy); }
+    // silent lives drift outward slowly
+    if(l.muted){ l.vx -= dx/d*0.02; l.vy -= dy/d*0.02; }
+    // soft walls
+    const m=60*S;
+    if(l.x<m) l.vx+=(m-l.x)*0.01; if(l.x>W-m) l.vx-=(l.x-W+m)*0.01;
+    if(l.y<m) l.vy+=(m-l.y)*0.01; if(l.y>H-90) l.vy-=(l.y-H+90)*0.01;
+    const damp = Math.pow(0.9, dt*60);
+    l.vx*=damp; l.vy*=damp;
+    const vmax=14*S; const sp=Math.hypot(l.vx,l.vy); if(sp>vmax){ l.vx*=vmax/sp; l.vy*=vmax/sp; }
+    l.x+=l.vx*dt*60; l.y+=l.vy*dt*60;
+    l.shiver*=0.9; l.onsetFlash*=0.9;
+  });
+  // archivist silence unravels the inheritance
+  const arch = lives[6];
+  unravel = clamp(unravel + (arch.muted ? dt*0.12 : -dt*0.25), 0, 1);
+  // particles
+  for(let i=sparks.length-1;i>=0;i--){ const p=sparks[i]; p.x+=p.vx; p.y+=p.vy; p.vy+=0.08; p.vx*=0.97; p.life-=dt*1.6; if(p.life<=0) sparks.splice(i,1); }
+  for(let i=strands.length-1;i>=0;i--){ const s=strands[i]; const target=Math.PI/2; s.av += (target-s.ang)*0.004; s.av*=0.96; s.ang+=s.av; s.life-=dt*0.5; if(s.life<=0) strands.splice(i,1); }
+  for(let i=ribbons.length-1;i>=0;i--){ const r=ribbons[i]; r.t+=dt*0.7; const e=r.t*r.t*(3-2*r.t);
+    r.x=lerp(r.sx,Wl.x,e)+Math.sin(r.t*9)*10*(1-e); r.y=lerp(r.sy,Wl.y,e);
+    if(r.t>=1){ weaveRibbon(r.br); ribbons.splice(i,1); } }
+}
+
+// ---------------------------------------------------------------- render
+function bridgeColor(t, a){
+  // gold (calm) -> amber -> red (harsh)
+  const h = lerp(46, 2, clamp(t,0,1)), s=lerp(70,88,t), L=lerp(64,52,t);
+  return `hsla(${h},${s}%,${L}%,${a})`;
+}
+function drawBridge(br, now){
+  const A=lives[br.a], B=lives[br.b];
+  if(br.snapped){ return; }
+  const sag = sagOf(br,A,B);
+  const mx=(A.x+B.x)/2, my=(A.y+B.y)/2+sag;
+  const dx=B.x-A.x, dy=B.y-A.y, d=Math.hypot(dx,dy)+1e-3, nx=-dy/d, ny=dx/d;
+  const th = br.thick;
+  const glow = th*(1-br.tension*0.4) + br.restore*0.6;
+  const strandsN = br.tension>0.45 ? 1+Math.round(br.tension*4) : 1; // fraying
+  g.globalCompositeOperation='lighter';
+  for(let s=0;s<strandsN;s++){
+    const fr = strandsN>1 ? (s/(strandsN-1)-0.5)*br.tension*14*S : 0;
+    g.beginPath(); g.moveTo(A.x,A.y);
+    const SEG=18;
+    for(let k=1;k<=SEG;k++){
+      const t=k/SEG; const bx=lerp(A.x,B.x,t), by=lerp(A.y,B.y,t)+sag*4*t*(1-t);
+      const env=Math.sin(Math.PI*t);
+      const jit = br.tension*(F.flux*3+0.2)*env*6*S*Math.sin(now*30+k*1.7+br.phase+s)*(br.tension>0.3?1:0.2);
+      const fray = fr*env*(0.6+0.4*Math.sin(now*3+k+s));
+      g.lineTo(bx+nx*(jit+fray), by+ny*(jit+fray));
+    }
+    g.strokeStyle = bridgeColor(br.tension, clamp(0.08+glow*0.9,0,1)/strandsN*1.6);
+    g.lineWidth = Math.max(0.6, th*9*S/Math.sqrt(strandsN));
+    g.shadowColor = bridgeColor(br.tension,0.9); g.shadowBlur = 18*glow;
+    g.stroke();
+  }
+  g.shadowBlur=0;
+  // calm progress: a slow bead travelling toward the well
+  if(br.calm>0.5){ const p=br.calm/4; g.fillStyle=`rgba(255,230,170,${0.5*p})`; g.beginPath(); g.arc(mx,my,2+3*p*S,0,7); g.fill(); }
+  g.globalCompositeOperation='source-over';
+}
+function drawWell(now){
+  const Wl=well();
+  // cloth as the floor of the well
+  g.save(); g.beginPath(); g.arc(Wl.x,Wl.y,Wl.r,0,7); g.clip();
+  g.fillStyle='#07070b'; g.fillRect(Wl.x-Wl.r,Wl.y-Wl.r,Wl.r*2,Wl.r*2);
+  const sz=Wl.r*2;
+  if(inheritedLoaded){
+    if(unravel<0.002){ g.globalAlpha=0.55; g.drawImage(inherited,Wl.x-Wl.r,Wl.y-Wl.r,sz,sz); }
+    else{
+      // thread-by-thread unravelling: rows slide down and fade
+      const rows=CLOTH/2, rh=sz/rows;
+      for(let r=0;r<rows;r++){
+        const seed=unravelSeeds[r];
+        const u=clamp((unravel*1.6-seed*0.6),0,1);
+        if(u>=1) continue;
+        g.globalAlpha=0.55*(1-u);
+        g.drawImage(inherited,0,r*2,CLOTH,2, Wl.x-Wl.r+Math.sin(seed*40+now)*u*20, Wl.y-Wl.r+r*rh+u*u*sz*1.2, sz, rh+0.5);
+      }
+    }
+  }
+  g.globalAlpha=0.9; g.drawImage(cloth,Wl.x-Wl.r,Wl.y-Wl.r,sz,sz);
+  g.globalAlpha=1;
+  const gr=g.createRadialGradient(Wl.x,Wl.y,Wl.r*0.2,Wl.x,Wl.y,Wl.r);
+  gr.addColorStop(0,'rgba(0,0,0,0)'); gr.addColorStop(1,'rgba(0,0,0,0.85)');
+  g.fillStyle=gr; g.fillRect(Wl.x-Wl.r,Wl.y-Wl.r,sz,sz);
+  g.restore();
+  g.strokeStyle='rgba(200,170,110,0.25)'; g.lineWidth=1.5; g.beginPath(); g.arc(Wl.x,Wl.y,Wl.r,0,7); g.stroke();
+  g.strokeStyle='rgba(200,170,110,0.08)'; g.beginPath(); g.arc(Wl.x,Wl.y,Wl.r+6,0,7); g.stroke();
+  // chroma ring on the lip of the well
+  const cmax=Math.max(...F.chroma)+1e-12;
+  for(let k=0;k<12;k++){
+    const v=F.chroma[k]/cmax*clamp(F.rms*8,0,1); const a=-Math.PI/2+k/12*Math.PI*2;
+    g.strokeStyle=`hsla(${k*30},50%,65%,${0.06+v*0.5})`; g.lineWidth=3;
+    g.beginPath(); g.arc(Wl.x,Wl.y,Wl.r+12,a+0.04,a+Math.PI/6-0.04); g.stroke();
+  }
+  g.fillStyle='rgba(210,190,150,0.35)'; g.font=`${11}px Georgia`; g.textAlign='center';
+  g.fillText('HEARING WELL', Wl.x, Wl.y+Wl.r+30);
+}
+function drawLife(l, now){
+  // the lives have no light of their own: dim bodies, lit only by bridges that touch them
+  let lit=0; bridges.forEach(br=>{ if(!br.snapped && (br.a===l.i||br.b===l.i)) lit+=br.thick*(1-br.tension*0.5); });
+  lit=clamp(lit/2.2,0,1);
+  const jx=(Math.random()-0.5)*l.shiver*10*S, jy=(Math.random()-0.5)*l.shiver*10*S;
+  const x=l.x+jx, y=l.y+jy, r=(9+l.energy*10)*S+3;
+  if(lit>0.02){ const gr=g.createRadialGradient(x,y,0,x,y,r*4); gr.addColorStop(0,lifeColor(l,0.25*lit,60)); gr.addColorStop(1,'rgba(0,0,0,0)'); g.fillStyle=gr; g.beginPath(); g.arc(x,y,r*4,0,7); g.fill(); }
+  g.fillStyle = `hsla(${l.hue},25%,${8+lit*22}%,1)`;
+  g.beginPath(); g.arc(x,y,r,0,7); g.fill();
+  g.strokeStyle = l.muted ? 'rgba(160,160,170,0.35)' : lifeColor(l,0.25+lit*0.6+l.onsetFlash*0.3,65);
+  g.lineWidth = 1.2+l.hover*1.5; if(l.muted) g.setLineDash([3,4]);
+  g.beginPath(); g.arc(x,y,r+2+l.onsetFlash*5,0,7); g.stroke(); g.setLineDash([]);
+  if(l.muted){ g.strokeStyle='rgba(150,150,160,0.35)'; g.beginPath(); g.moveTo(x-r*0.6,y); g.lineTo(x+r*0.6,y); g.stroke(); }
+  g.textAlign='center'; g.font=`${Math.round(12+2*S)}px Georgia`;
+  g.fillStyle = l.muted ? 'rgba(150,150,160,0.45)' : `hsla(${l.hue},40%,${55+lit*25}%,${0.45+lit*0.5})`;
+  g.fillText(l.name, x, y-r-10);
+  if(l.hover>0.1){
+    g.font='10px Georgia'; g.fillStyle=`rgba(220,200,160,${0.6*l.hover})`;
+    const nm=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'][((Math.round(l.midi)%12)+12)%12];
+    g.fillText(`${l.lo}-${l.hi}Hz · ${nm} · ${(l.energy*100|0)}% · ${l.muted?'click to restore':'click to silence'}`, x, y+r+16);
+  }
+}
+let hoverIdx=-1;
+function render(now){
+  g.globalCompositeOperation='source-over';
+  g.fillStyle='rgba(5,6,10,0.42)'; g.fillRect(0,0,W,H);
+  // dust drifting in the commons, faintly lit by overall energy
+  const e=clamp(F.rms*6,0,1);
+  dust.forEach(d=>{ d.y-=0.00005*(1+d.z); if(d.y<0) d.y=1; const x=(d.x+Math.sin(now*0.1+d.p)*0.01)*W, y=d.y*H;
+    g.fillStyle=`rgba(200,180,140,${0.04+0.08*d.z*e})`; g.fillRect(x,y,1.2+d.z,1.2+d.z); });
+  drawWell(now);
+  bridges.slice().sort((a,b)=>a.thick-b.thick).forEach(br=>drawBridge(br,now));
+  // dangling snapped halves
+  g.globalCompositeOperation='lighter';
+  strands.forEach(s=>{
+    const P=s.ax; const ex=P.x+Math.cos(s.ang)*s.len*s.life, ey=P.y+Math.sin(s.ang)*s.len*s.life;
+    g.strokeStyle=bridgeColor(s.col,0.5*s.life); g.lineWidth=1.5*S+1;
+    g.beginPath(); g.moveTo(P.x,P.y); g.quadraticCurveTo((P.x+ex)/2+8,(P.y+ey)/2+12,ex,ey); g.stroke();
+  });
+  sparks.forEach(p=>{ g.fillStyle=`hsla(${p.hue},95%,${55+p.life*30}%,${p.life})`; g.fillRect(p.x,p.y,2,2); });
+  ribbons.forEach(r=>{ const A=lives[r.br.a],B=lives[r.br.b];
+    g.strokeStyle=lifeColor(A,0.7*(1-r.t*0.5)); g.lineWidth=2; g.beginPath(); g.moveTo(r.x-10,r.y-6); g.quadraticCurveTo(r.x,r.y+8,r.x+10,r.y-6); g.stroke();
+    g.strokeStyle=lifeColor(B,0.7*(1-r.t*0.5)); g.beginPath(); g.moveTo(r.x-10,r.y-2); g.quadraticCurveTo(r.x,r.y+12,r.x+10,r.y-2); g.stroke(); });
+  g.globalCompositeOperation='source-over';
+  lives.forEach(l=>{ l.hover=lerp(l.hover, l.i===hoverIdx?1:0, 0.2); drawLife(l,now); });
+  // HUD
+  g.textAlign='left'; g.font='11px Georgia'; g.fillStyle='rgba(210,190,150,0.4)';
+  const nm=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+  const calm = bridges.filter(b=>!b.snapped&&b.tension<0.2).length, harsh=bridges.filter(b=>!b.snapped&&b.tension>0.6).length, live=bridges.filter(b=>!b.snapped).length;
+  const lines=[trackName||'no song yet',
+    `bridges ${live}/21 · calm ${calm} · strained ${harsh}`,
+    `rms ${F.rms.toFixed(3)} · centroid ${F.centroid|0}Hz · key-color ${nm[F.domPc||0]} · pitch ${nm[((Math.round(F.dom)%12)+12)%12]}`,
+    `sub ${(F.bands.sub*1e3).toFixed(1)} bass ${(F.bands.bass*1e3).toFixed(1)} mid ${(F.bands.mid*1e3).toFixed(1)} high ${(F.bands.high*1e3).toFixed(1)}`,
+    `cloth: ${ribbonCount} ribbons this song${inheritedLoaded?' · over an inherited cloth':''}${unravel>0.01?' · unravelling '+(unravel*100|0)+'%':''}`];
+  lines.forEach((t,i)=>g.fillText(t,16,H-110+i*15));
+}
+
+// ---------------------------------------------------------------- loop
+let lastT=performance.now();
+function frame(t){
+  const dt=Math.min(0.05,(t-lastT)/1000); lastT=t;
+  const now = ac? ac.currentTime : t/1000;
+  analyse(now, dt);
+  step(dt, t/1000);
+  render(t/1000);
+  if(buffer){ const ct=curTime(); if(!seeking) $('seek').value = Math.round(ct/buffer.duration*1000); $('time').textContent = fmt(ct)+' / '+fmt(buffer.duration); }
+  requestAnimationFrame(frame);
+}
+function fmt(s){ s=Math.max(0,s); return Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0'); }
+requestAnimationFrame(frame);
+
+// ---------------------------------------------------------------- UI
+let seeking=false;
+$('play').onclick=()=>{ togglePlay(); hideIntroSoon(); };
+$('demo').onclick=()=>{ loadDemo(); hideIntroSoon(); };
+$('file').onchange=e=>{ const f=e.target.files[0]; if(f) loadFile(f); e.target.value=''; };
+const seek=$('seek');
+seek.addEventListener('input',()=>{ seeking=true; if(buffer) $('time').textContent=fmt(seek.value/1000*buffer.duration)+' / '+fmt(buffer.duration); });
+seek.addEventListener('change',()=>{ seeking=false; if(buffer) seekTo(seek.value/1000*buffer.duration); });
+function pick(x,y){ let best=-1,bd=1e9; lives.forEach(l=>{ const d=Math.hypot(l.x-x,l.y-y); if(d<bd){bd=d;best=l.i;} }); return bd<40*S+18?best:-1; }
+cv.addEventListener('mousemove',e=>{ hoverIdx=pick(e.clientX,e.clientY); cv.style.cursor=hoverIdx>=0?'pointer':'default'; });
+cv.addEventListener('click',e=>{ const i=pick(e.clientX,e.clientY); if(i>=0){ ensureAudio(); toggleMute(i); } });
+window.addEventListener('keydown',e=>{
+  if(e.target.tagName==='INPUT' && e.target.type!=='range') return;
+  const k=e.key;
+  if(k===' '){ e.preventDefault(); togglePlay(); hideIntroSoon(); }
+  else if(k==='ArrowRight'){ e.preventDefault(); seekTo(curTime()+5); }
+  else if(k==='ArrowLeft'){ e.preventDefault(); seekTo(curTime()-5); }
+  else if(k>='1'&&k<='7'){ ensureAudio(); toggleMute(+k-1); }
+  else if(k==='0'){ lives.forEach(l=>{ if(l.muted){ l.muted=false; applyMute(l);} }); say('Everyone is home.'); }
+  else if(k==='d'||k==='D'){ loadDemo(); hideIntroSoon(); }
+  else if(k==='o'||k==='O'){ $('file').click(); }
+  else if(k==='x'||k==='X'){ clearInheritance(); }
+});
+['dragenter','dragover'].forEach(ev=>window.addEventListener(ev,e=>{ e.preventDefault(); $('drop').style.display='flex'; }));
+['dragleave','drop'].forEach(ev=>window.addEventListener(ev,e=>{ e.preventDefault(); $('drop').style.display='none'; }));
+window.addEventListener('drop',e=>{ const f=e.dataTransfer&&e.dataTransfer.files[0]; if(f){ loadFile(f); hideIntroSoon(); } });
+let introHidden=false;
+function hideIntroSoon(){ if(introHidden) return; introHidden=true; setTimeout(()=>{ $('intro').style.opacity=0; },2500); }
+setTimeout(hideIntroSoon, 9000);
+window.addEventListener('beforeunload', saveCloth);
+say('Press Demo or drop a song. Click Tide to take away the bass.');
+</script>
+</body>
+</html>

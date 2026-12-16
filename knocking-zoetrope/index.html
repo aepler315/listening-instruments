@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Knocking Zoetrope</title>
+<style>
+  html,body{margin:0;height:100%;background:#050406;overflow:hidden;font-family:Georgia,'Times New Roman',serif;color:#e8dcc4}
+  canvas{display:block;position:fixed;inset:0;width:100%;height:100%}
+  #overlay{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;pointer-events:none;transition:opacity 2.5s ease;text-align:center}
+  #overlay h1{font-weight:normal;letter-spacing:.35em;font-size:clamp(22px,4vw,52px);margin:0 0 .6em;color:#f3e6c8;text-shadow:0 0 30px rgba(255,200,120,.35)}
+  #overlay p{margin:0;opacity:.7;font-style:italic;letter-spacing:.05em}
+  #overlay.hidden{opacity:0}
+  #bar{position:fixed;left:0;right:0;bottom:0;display:flex;gap:10px;align-items:center;padding:12px 18px;background:linear-gradient(transparent,rgba(0,0,0,.75));transition:opacity .6s;font-family:system-ui,sans-serif;font-size:13px}
+  #bar.idle{opacity:.08}
+  #bar button,#bar label{background:rgba(255,235,200,.08);border:1px solid rgba(255,235,200,.25);color:#f0e2c6;padding:6px 12px;border-radius:3px;cursor:pointer;font:inherit}
+  #bar button:hover,#bar label:hover{background:rgba(255,235,200,.18)}
+  #seek{flex:1;accent-color:#d9a85b}
+  #time{min-width:92px;text-align:right;opacity:.75;font-variant-numeric:tabular-nums}
+  #hud{position:fixed;top:14px;left:16px;font:11px/1.55 ui-monospace,Consolas,monospace;color:rgba(240,225,195,.6);white-space:pre;pointer-events:none}
+  #state{position:fixed;top:14px;right:18px;font-size:14px;letter-spacing:.3em;color:rgba(255,240,215,.75);pointer-events:none;text-transform:uppercase}
+  #drop{position:fixed;inset:0;border:2px dashed rgba(255,220,160,.5);display:none;pointer-events:none}
+  #drop.on{display:block}
+  input[type=file]{display:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="overlay"><h1>THE KNOCKING ZOETROPE</h1><p>Drop a song, or press Demo. Steady beats bring the figures to life, and silence freezes them.</p></div>
+<div id="hud"></div>
+<div id="state"></div>
+<div id="drop"></div>
+<div id="bar">
+  <button id="play">Play</button>
+  <label>Open<input id="file" type="file" accept="audio/*,.flac,.mp3,.wav,.ogg,.m4a"></label>
+  <button id="demo">Demo</button>
+  <input id="seek" type="range" min="0" max="1000" value="0">
+  <span id="time">0:00 / 0:00</span>
+  <button id="clear" title="Clear saved cracks">Mend</button>
+</div>
+<script>
+'use strict';
+// ---------------------------------------------------------------- setup
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+function resize(){ DPR = Math.min(2, window.devicePixelRatio||1); W = innerWidth; H = innerHeight; cv.width = W*DPR; cv.height = H*DPR; g.setTransform(DPR,0,0,DPR,0,0); }
+addEventListener('resize', resize); resize();
+const $ = id => document.getElementById(id);
+const hud = $('hud'), stateEl = $('state'), bar = $('bar');
+let showHud = true;
+
+let ctx = null, analyser, anL, anR, splitter, gainNode;
+let buffer = null, src = null, startedAt = 0, offsetAt = 0, playing = false, trackName = 'none';
+const FFT = 2048;
+let freq, freqPrev, timeBuf, tL, tR;
+
+function ensureCtx(){
+  if (ctx) return;
+  ctx = new (window.AudioContext||window.webkitAudioContext)();
+  analyser = ctx.createAnalyser(); analyser.fftSize = FFT; analyser.smoothingTimeConstant = 0.2;
+  splitter = ctx.createChannelSplitter(2);
+  anL = ctx.createAnalyser(); anR = ctx.createAnalyser(); anL.fftSize = anR.fftSize = 1024;
+  gainNode = ctx.createGain();
+  gainNode.connect(analyser); analyser.connect(ctx.destination);
+  gainNode.connect(splitter); splitter.connect(anL,0); splitter.connect(anR,1);
+  freq = new Float32Array(analyser.frequencyBinCount); freqPrev = new Float32Array(analyser.frequencyBinCount);
+  timeBuf = new Float32Array(FFT); tL = new Float32Array(1024); tR = new Float32Array(1024);
+}
+
+// ---------------------------------------------------------------- transport
+function curTime(){ if (!buffer) return 0; return playing ? Math.min(buffer.duration, offsetAt + ctx.currentTime - startedAt) : offsetAt; }
+function stopSrc(){ if (src){ src.onended = null; try{ src.stop(); }catch(e){} src.disconnect(); src = null; } }
+function play(at){
+  if (!buffer) return; ensureCtx(); if (ctx.state === 'suspended') ctx.resume();
+  stopSrc();
+  offsetAt = Math.max(0, Math.min(buffer.duration - 0.01, at == null ? offsetAt : at));
+  src = ctx.createBufferSource(); src.buffer = buffer; src.connect(gainNode);
+  src.onended = () => { playing = false; offsetAt = 0; $('play').textContent = 'Play'; };
+  src.start(0, offsetAt); startedAt = ctx.currentTime; playing = true; $('play').textContent = 'Pause';
+}
+function pause(){ if (!playing) return; offsetAt = curTime(); stopSrc(); playing = false; $('play').textContent = 'Play'; }
+function toggle(){ if (!buffer) return startDemo(); playing ? pause() : play(); }
+function seek(t){ if (!buffer) return; if (playing) play(t); else offsetAt = Math.max(0, Math.min(buffer.duration, t)); resetAnalysis(false); }
+
+async function loadFile(file){
+  ensureCtx(); if (ctx.state === 'suspended') await ctx.resume();
+  stateEl.textContent = 'decoding';
+  try {
+    const ab = await file.arrayBuffer();
+    buffer = await ctx.decodeAudioData(ab);
+    trackName = file.name; onNewTrack(); play(0);
+  } catch(e){ stateEl.textContent = 'could not decode'; }
+}
+$('file').addEventListener('change', e => { const f = e.target.files[0]; if (f) loadFile(f); e.target.value = ''; });
+addEventListener('dragover', e => { e.preventDefault(); $('drop').classList.add('on'); });
+addEventListener('dragleave', e => { if (e.target === document.documentElement || !e.relatedTarget) $('drop').classList.remove('on'); });
+addEventListener('drop', e => { e.preventDefault(); $('drop').classList.remove('on'); const f = e.dataTransfer.files[0]; if (f) loadFile(f); });
+$('play').onclick = toggle; $('demo').onclick = () => startDemo();
+$('clear').onclick = () => { cracks = []; saveCracks(); };
+let seeking = false;
+$('seek').addEventListener('input', () => { seeking = true; });
+$('seek').addEventListener('change', () => { if (buffer) seek($('seek').value/1000*buffer.duration); seeking = false; });
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' && e.target.type !== 'range') return;
+  const k = e.key.toLowerCase();
+  if (k === ' '){ e.preventDefault(); toggle(); }
+  else if (k === 'arrowright') seek(curTime()+5);
+  else if (k === 'arrowleft') seek(curTime()-5);
+  else if (k === 'home') seek(0);
+  else if (k === 'd') startDemo();
+  else if (k === 'o') $('file').click();
+  else if (k === 'h') { showHud = !showHud; hud.style.display = showHud ? '' : 'none'; }
+  else if (k === 'm') { cracks = []; saveCracks(); }
+  else if (k === 'f') { if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(()=>{}); else document.exitFullscreen(); }
+  poke();
+});
+let idleT = 0; function poke(){ bar.classList.remove('idle'); idleT = 0; }
+addEventListener('mousemove', poke);
+setTimeout(() => $('overlay').classList.add('hidden'), 4500);
+
+// ---------------------------------------------------------------- demo synthesis
+async function startDemo(){
+  ensureCtx(); if (ctx.state === 'suspended') await ctx.resume();
+  stateEl.textContent = 'composing';
+  const SR = 44100, DUR = 62;
+  const oc = new OfflineAudioContext(2, SR*DUR, SR);
+  const master = oc.createGain(); master.gain.value = 0.55; master.connect(oc.destination);
+  const noise = oc.createBuffer(1, SR, SR); { const d = noise.getChannelData(0); for (let i=0;i<d.length;i++) d[i] = Math.random()*2-1; }
+  const pan = (v) => { const p = oc.createStereoPanner(); p.pan.value = v; p.connect(master); return p; };
+  const busC = pan(-0.35), busM = pan(0.3), busB = pan(0), busD = pan(0.05);
+  const BPM = 100, B = 60/BPM;
+  const mtof = m => 440*Math.pow(2,(m-69)/12);
+  function tone(bus, type, m, t, d, v, a=0.01, r=0.15, detune=0){
+    const o = oc.createOscillator(), e = oc.createGain();
+    o.type = type; o.frequency.value = mtof(m); o.detune.value = detune;
+    e.gain.setValueAtTime(0, t); e.gain.linearRampToValueAtTime(v, t+a);
+    e.gain.setValueAtTime(v, t+Math.max(a, d-r)); e.gain.linearRampToValueAtTime(0, t+d);
+    o.connect(e); e.connect(bus); o.start(t); o.stop(t+d+0.05);
+  }
+  function kick(t, v=1){ const o = oc.createOscillator(), e = oc.createGain(); o.frequency.setValueAtTime(140,t); o.frequency.exponentialRampToValueAtTime(42,t+0.12); e.gain.setValueAtTime(0.9*v,t); e.gain.exponentialRampToValueAtTime(0.001,t+0.35); o.connect(e); e.connect(busD); o.start(t); o.stop(t+0.4); }
+  function nz(t, f, q, d, v, type='bandpass'){ const s = oc.createBufferSource(); s.buffer = noise; const bf = oc.createBiquadFilter(); bf.type = type; bf.frequency.value = f; bf.Q.value = q; const e = oc.createGain(); e.gain.setValueAtTime(v,t); e.gain.exponentialRampToValueAtTime(0.001,t+d); s.connect(bf); bf.connect(e); e.connect(busD); s.start(t, Math.random()*0.5); s.stop(t+d+0.02); }
+  const snare = (t,v=1) => { nz(t,1800,0.8,0.18,0.5*v); tone(busD,'triangle',55,t,0.08,0.25*v,0.002,0.06); };
+  const hat = (t,v=1) => nz(t,8000,1.2,0.05,0.18*v,'highpass');
+  const crash = (t) => nz(t,5000,0.4,1.6,0.6,'highpass');
+  // motif: 8 notes, 2 bars; varies by transposition/ornament
+  const motifR = [0,0.5,1,1.5,2,3,3.5,4], motifP = [0,3,7,5,3,2,-2,0], motifL = [0.45,0.45,0.45,0.45,0.9,0.45,0.45,1.8];
+  function motif(t, root, varN){ for (let i=0;i<8;i++){ let p = motifP[i]; if (varN===1 && i===5) p = 5; if (varN===2 && i>=6) p += 12; tone(busM,'square',root+p,t+motifR[i]*B,motifL[i]*B,0.07,0.005,0.08); tone(busM,'sine',root+p+12,t+motifR[i]*B,motifL[i]*B,0.05,0.005,0.08); } }
+  const prog = [[45,[57,60,64]],[41,[57,60,65]],[43,[55,59,62]],[40,[56,59,64]]]; // Am F G E
+  function bar(t, chordIdx, drums, dens){
+    const [bass, ch] = prog[chordIdx%4];
+    for (const n of ch) tone(busC,'sawtooth',n,t,4*B,0.035,0.08,0.6,(Math.random()-.5)*12);
+    tone(busB,'triangle',bass,t,1.8*B,0.35,0.01,0.2); tone(busB,'triangle',bass,t+2*B,1.6*B,0.3,0.01,0.2); tone(busB,'sine',bass+12,t+3.5*B,0.4*B,0.2);
+    if (drums){ kick(t); kick(t+2*B); if (dens>1) kick(t+2.5*B,0.7); snare(t+B); snare(t+3*B); for (let i=0;i<8;i++) hat(t+i*0.5*B, i%2?0.6:1); }
+  }
+  let t = 0.2, bi = 0;
+  // A: 8 bars groove with motif every 2 bars (≈19.2s)
+  for (let k=0;k<8;k++,bi++){ bar(t, bi, k>0, 1); if (k%2===0) motif(t, 69, k===4?1:0); t += 4*B; }
+  // B: dissonance -> resolution (2 bars)
+  crash(t); kick(t,1.2);
+  for (const n of [57,58,63,64,70]) tone(busC,'sawtooth',n,t,4*B,0.05,0.02,0.4);
+  tone(busB,'triangle',39,t,4*B,0.35); tone(busM,'square',75,t,4*B,0.05);
+  for (let i=0;i<4;i++){ snare(t+i*B,0.6); kick(t+i*B); }
+  t += 4*B;
+  for (const n of [57,60,64,69]) tone(busC,'sawtooth',n,t,4*B,0.045,0.05,1.2);
+  tone(busB,'triangle',45,t,4*B,0.35,0.01,1.0); tone(busM,'sine',81,t,4*B,0.08,0.02,1.4);
+  t += 4*B;
+  // silence (fermata) ~3.5s
+  t += 3.5;
+  // held sustain chord, no onsets (another fermata) ~5s
+  for (const n of [52,57,60,64]) tone(busC,'sine',n,t,5,0.09,1.2,1.5);
+  t += 5.2;
+  // A': drop back on downbeat, motif varied, denser
+  crash(t);
+  for (let k=0;k<6;k++,bi++){ bar(t, bi, true, 2); if (k%2===0) motif(t, 69, k===2?2:0); t += 4*B; }
+  // solo: unmetered single voice, no drums
+  { let s = t; const ph = [76,77,79,81,79,77,76,74,72,74,76,72,71,69]; for (let i=0;i<ph.length;i++){ const d = 0.25+0.35*Math.abs(Math.sin(i*1.7)); tone(busM,'sine',ph[i],s,d*1.2,0.14,0.02,0.1); s += d; } t = s + 0.4; }
+  // finale: big hits + motif, ending ring
+  for (let k=0;k<2;k++,bi++){ bar(t, bi, true, 2); motif(t, 69, 0); t += 4*B; }
+  crash(t); kick(t,1.6); snare(t,1.4);
+  for (const n of [45,57,64,69,72,76]) tone(busC,'sawtooth',n,t,3,0.05,0.005,2.5);
+  const out = await oc.startRendering();
+  buffer = out; trackName = 'demo'; onNewTrack(); play(0);
+}
+
+// ---------------------------------------------------------------- analysis state
+const SLOTS = 24, FRAMES = 12;
+const A = {};
+function resetAnalysis(full){
+  A.fluxHist = []; A.rmsHist = []; A.centHist = []; A.onsets = []; A.lastOnset = -1;
+  A.fluxEnv = []; A.bpm = A.bpm || 100; A.beat = 60/A.bpm; A.steady = 0;
+  A.quietMs = 0; A.sustainMs = 0; A.fermata = false; A.fermataAmt = 0;
+  A.peakHist = []; A.soloAmt = 0;
+  if (full){ A.motifs = new Map(); A.gravity = null; A.motifCount = 0; }
+}
+resetAnalysis(true);
+const F = { sub:0, bass:0, mid:0, high:0, rms:0, flux:0, centroid:0, flatness:1, chroma:new Float32Array(12), pitch:0, pc:-1, stereo:0, onset:false };
+
+function onNewTrack(){
+  resetAnalysis(true); loadCracks(); globalFrame = 0;
+  $('overlay').classList.add('hidden'); stateEl.textContent = '';
+}
+
+const NOTE = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+function analyse(now, dt){
+  analyser.getFloatFrequencyData(freq);
+  analyser.getFloatTimeDomainData(timeBuf);
+  anL.getFloatTimeDomainData(tL); anR.getFloatTimeDomainData(tR);
+  const N = freq.length, binHz = ctx.sampleRate/FFT;
+  let sub=0,bass=0,mid=0,high=0,flux=0,cn=0,cd=0,logSum=0,linSum=0,cnt=0;
+  F.chroma.fill(0);
+  let pMax = 0, pBin = 0;
+  for (let i=1;i<N;i++){
+    const db = Math.max(-140, freq[i]);
+    const m = Math.pow(10, db/20);
+    const hz = i*binHz;
+    const p = m*m;
+    if (hz<60) sub+=p; else if (hz<250) bass+=p; else if (hz<2000) mid+=p; else if (hz<12000) high+=p;
+    const d = m - freqPrev[i]; if (d>0) flux += d; freqPrev[i] = m;
+    cn += hz*m; cd += m;
+    if (hz>40 && hz<10000){ logSum += Math.log(m+1e-12); linSum += m; cnt++; }
+    if (hz>=55 && hz<=5000){ const midi = 69+12*Math.log2(hz/440); const pc = ((Math.round(midi)%12)+12)%12; F.chroma[pc] += p; }
+    if (hz>=60 && hz<=1500 && m>pMax){ pMax = m; pBin = i; }
+  }
+  F.sub=Math.sqrt(sub); F.bass=Math.sqrt(bass); F.mid=Math.sqrt(mid); F.high=Math.sqrt(high);
+  F.flux = flux; F.centroid = cd>0 ? cn/cd : 0;
+  F.flatness = cnt ? Math.exp(logSum/cnt)/((linSum/cnt)+1e-12) : 1;
+  let cm = 0; for (let k=0;k<12;k++) cm = Math.max(cm, F.chroma[k]); if (cm>0) for (let k=0;k<12;k++) F.chroma[k]/=cm;
+  if (pBin>1 && pBin<N-1){ const a=freq[pBin-1], b=freq[pBin], c=freq[pBin+1]; const off = 0.5*(a-c)/(a-2*b+c||1); F.pitch = (pBin+off)*binHz; } else F.pitch = 0;
+  let r=0; for (let i=0;i<timeBuf.length;i++) r += timeBuf[i]*timeBuf[i]; F.rms = Math.sqrt(r/timeBuf.length);
+  let el=0, er=0; for (let i=0;i<tL.length;i++){ el+=tL[i]*tL[i]; er+=tR[i]*tR[i]; }
+  F.stereo = (Math.sqrt(er)-Math.sqrt(el))/(Math.sqrt(er)+Math.sqrt(el)+1e-6);
+  let best=0, bi=-1; for (let k=0;k<12;k++) if (F.chroma[k]>best){ best=F.chroma[k]; bi=k; } F.pc = bi;
+
+  // histories (time-stamped)
+  A.fluxHist.push(flux); if (A.fluxHist.length>90) A.fluxHist.shift();
+  A.rmsHist.push({t:now, v:F.rms}); while (A.rmsHist.length && now-A.rmsHist[0].t>4000) A.rmsHist.shift();
+  A.centHist.push({t:now, v:F.centroid}); while (A.centHist.length && now-A.centHist[0].t>700) A.centHist.shift();
+  A.fluxEnv.push({t:now, v:flux}); while (A.fluxEnv.length && now-A.fluxEnv[0].t>6000) A.fluxEnv.shift();
+  A.peakHist.push(flux); if (A.peakHist.length>600) A.peakHist.shift();
+
+  // adaptive onset threshold: median + scaled MAD
+  const sorted = A.fluxHist.slice().sort((a,b)=>a-b);
+  const med = sorted[sorted.length>>1]||0;
+  const mad = sorted.map(v=>Math.abs(v-med)).sort((a,b)=>a-b)[sorted.length>>1]||0;
+  const thr = med + 2.2*mad + 0.02;
+  F.onset = false;
+  if (flux>thr && now-A.lastOnset>110 && F.rms>0.004){
+    F.onset = true; A.lastOnset = now;
+    A.onsets.push({t:now, pc:F.pc, rms:F.rms}); if (A.onsets.length>64) A.onsets.shift();
+    onOnset(now);
+  }
+  F.thr = thr;
+  // tempo via autocorrelation of flux envelope, ~twice a second
+  if ((A.tempoTick = (A.tempoTick||0)+dt) > 500 && A.fluxEnv.length>120){
+    A.tempoTick = 0; estimateTempo();
+  }
+}
+
+function estimateTempo(){
+  const e = A.fluxEnv, n = e.length; const span = (e[n-1].t - e[0].t)/1000; const fps = (n-1)/span;
+  const mean = e.reduce((s,x)=>s+x.v,0)/n; const x = e.map(o=>Math.max(0,o.v-mean));
+  let best = 0, bestLag = 0;
+  const lo = Math.max(2, Math.floor(fps*60/180)), hi = Math.min(n-2, Math.ceil(fps*60/60));
+  for (let L=lo; L<=hi; L++){
+    let s=0; for (let i=L;i<n;i++) s += x[i]*x[i-L];
+    s /= (n-L);
+    const bpm = 60*fps/L; const w = Math.exp(-Math.pow(Math.log2(bpm/110),2)*1.2); // prefer ~110
+    if (s*w>best){ best=s*w; bestLag=L; }
+  }
+  let z=0; for (let i=0;i<n;i++) z += x[i]*x[i]; z/=n;
+  if (bestLag){
+    const bpm = 60*fps/bestLag; A.bpm += (bpm - A.bpm)*0.35; A.beat = 60/A.bpm;
+    A.steady += ((z>0 ? Math.min(1, best/z*1.6) : 0) - A.steady)*0.4;
+  }
+}
+
+// ---------------------------------------------------------------- motif gravity
+function onOnset(now){
+  triggerStrobe();
+  const o = A.onsets; if (o.length<8) return;
+  const w = o.slice(-8);
+  const iois = []; for (let i=1;i<8;i++) iois.push(w[i].t-w[i-1].t);
+  const ref = iois.slice().sort((a,b)=>a-b)[3] || 1;
+  const q = iois.map(v=>Math.max(1,Math.min(8,Math.round(v/ref*2))));
+  const base = w[0].pc; const ints = w.map(x=>(((x.pc-base)%12)+12)%12);
+  const key = q.join('') + '|' + ints.join('.');
+  const rec = A.motifs.get(key) || {n:0, acc:0, first: ((w[1].pc-w[0].pc+18)%12)-6};
+  rec.n++; rec.acc += w.reduce((s,x)=>s+x.rms,0)/8; rec.lastT = now;
+  A.motifs.set(key, rec);
+  if (A.motifs.size>400){ for (const [k,v] of A.motifs) if (v.n<2){ A.motifs.delete(k); } }
+  // most frequent becomes gravity
+  let top = null, topK = null; for (const [k,v] of A.motifs) if (!top || v.n>top.n){ top=v; topK=k; }
+  if (top && top.n>=2) A.gravity = {key:topK, n:top.n, strength:Math.min(1.6, top.acc/top.n*9), dir:top.first*(Math.PI/6)};
+  if (A.gravity && key===A.gravity.key && now - (A.lastSlam||0) > 600){ A.lastSlam = now; slam(A.gravity); }
+}
+let slamAmt = 0, slamDir = 0, slamFlash = 0;
+function slam(gr){ slamAmt = Math.max(slamAmt, 0.6 + gr.strength*0.5); slamDir = gr.dir; slamFlash = 1; A.motifCount++; }
+
+// ---------------------------------------------------------------- cracks (persistent scars)
+let cracks = [];
+const crackKey = () => 'knocking-zoetrope:cracks:' + trackName;
+function loadCracks(){ try { cracks = JSON.parse(localStorage.getItem(crackKey())||'[]'); } catch(e){ cracks = []; } }
+function saveCracks(){ try { localStorage.setItem(crackKey(), JSON.stringify(cracks.slice(-80))); } catch(e){} }
+function addCrack(size){
+  const a = WINDOW_ANGLE - drumAngle;
+  const c = {a: ((a%(2*Math.PI))+2*Math.PI)%(2*Math.PI), s: Math.min(1, size), seed: Math.floor(Math.random()*1e9), born: Date.now()};
+  cracks.push(c); if (cracks.length>80) cracks.shift(); saveCracks(); crackFlash = 1;
+}
+function rng(seed){ let s = seed>>>0; return () => { s = (s*1664525+1013904223)>>>0; return s/4294967296; }; }
+let crackFlash = 0, lastCrackT = 0, rmsShort = 0;
+
+// ---------------------------------------------------------------- figure state
+const CHORES = ['pour','sweep','cradle','laundry','knead','wave','stir','fold'];
+const figs = [];
+for (let i=0;i<SLOTS;i++) figs.push({chore: CHORES[(i*5+3)%CHORES.length], phaseOff: (i*7)%FRAMES, pull:0, vel:0, free:0, freeX:0, freeY:0, bounce:0});
+let globalFrame = 0, strobe = 0, drumAngle = 0, timeScale = 1, tilt = 0, burn = 0, hueC = 40, soloIdx = -1, dropAmt = 0;
+const WINDOW_ANGLE = -Math.PI/2;
+function triggerStrobe(){ if (A.fermata) return; strobe = 1; globalFrame++; }
+
+// ---------------------------------------------------------------- state machines
+function updateStates(now, dt){
+  // fermata A: quiet relative to 4s mean with stable centroid
+  const mean = A.rmsHist.reduce((s,x)=>s+x.v,0)/Math.max(1,A.rmsHist.length);
+  const cs = A.centHist.map(x=>x.v); const cm = cs.reduce((a,b)=>a+b,0)/Math.max(1,cs.length);
+  const csd = Math.sqrt(cs.reduce((s,v)=>s+(v-cm)*(v-cm),0)/Math.max(1,cs.length));
+  const stableCent = F.rms<0.002 || csd < Math.max(150, cm*0.18);
+  if ((F.rms < 0.15*mean || F.rms < 0.0025) && stableCent) A.quietMs += dt; else A.quietMs = 0;
+  // fermata B: held sustain, no onsets for > 1.5 bars while sounding
+  const bar15 = 1.5*4*A.beat*1000;
+  if (F.rms>0.0025 && now - A.lastOnset > bar15 && stableCent) A.sustainMs = now - A.lastOnset; else A.sustainMs = 0;
+  const want = A.quietMs > 600 || A.sustainMs > bar15;
+  if (want && !A.fermata){ A.fermata = true; A.fermataStart = now; }
+  if (!want && A.fermata){ A.fermata = false; dropAmt = 1; for (const f of figs) f.bounce = 1; strobe = 1; globalFrame++; }
+  A.fermataAmt += ((A.fermata?1:0) - A.fermataAmt) * Math.min(1, dt/(A.fermata?180:90));
+  timeScale = 1 - A.fermataAmt;
+  // solo: low flatness, one dominant band
+  const bands = [F.sub,F.bass,F.mid,F.high]; const tot = bands.reduce((a,b)=>a+b,0)+1e-9;
+  const domFrac = Math.max(...bands)/tot; const active = bands.filter(b=>b/tot>0.12).length;
+  const soloNow = F.flatness < 0.22 && active===1 && domFrac>0.7 && F.rms>0.01 && !A.fermata && A.steady<0.55;
+  if (soloNow && soloIdx<0) soloIdx = ((Math.round((WINDOW_ANGLE - drumAngle)/(2*Math.PI/SLOTS)) % SLOTS) + SLOTS) % SLOTS;
+  A.soloAmt += ((soloNow?1:0) - A.soloAmt) * Math.min(1, dt/(soloNow?600:1500));
+  if (A.soloAmt<0.02 && !soloNow) soloIdx = -1;
+  // cracks: flux above 95th pct of history or rms jump >3x
+  rmsShort += (F.rms - rmsShort)*0.08;
+  const sp = A.peakHist.slice().sort((a,b)=>a-b); const p95 = sp[Math.floor(sp.length*0.95)]||Infinity;
+  const p99 = sp[Math.floor(sp.length*0.995)]||Infinity;
+  const jump = F.rms > 3*rmsShort + 0.02 && rmsShort>0.002;
+  if (A.peakHist.length>300 && now-lastCrackT>2500 && ((F.onset && F.flux>p95*1.35 && F.flux>=p99) || jump)){
+    lastCrackT = now; addCrack(0.35 + Math.min(0.65, F.flux/(p95*3+1e-9)));
+  }
+}
+
+// ---------------------------------------------------------------- drawing
+function figurePose(chore, ph){ // ph 0..1 cycle, returns limb angles
+  const s = Math.sin(ph*Math.PI*2), c = Math.cos(ph*Math.PI*2);
+  switch(chore){
+    case 'pour':   return {lean:0.15+0.15*s, armA:-1.2+0.7*s, armB:-0.6+0.5*s, legA:0.1, legB:-0.1, prop:'jug', pa:0.9+0.9*Math.max(0,s)};
+    case 'sweep':  return {lean:0.3, armA:0.6+0.6*s, armB:0.4+0.6*s, legA:0.25*c, legB:-0.25*c, prop:'broom', pa:0.5+0.6*s};
+    case 'cradle': return {lean:0.25+0.05*s, armA:0.9, armB:0.7, legA:0.15, legB:-0.15, prop:'cradle', pa:0.45*s};
+    case 'laundry':return {lean:-0.1, armA:-2.6+0.5*s, armB:-2.2+0.5*c, legA:0.1, legB:-0.1, prop:'sheet', pa:s};
+    case 'knead':  return {lean:0.35+0.2*Math.abs(s), armA:1.1+0.3*s, armB:1.1-0.3*s, legA:0.12, legB:-0.12, prop:'table', pa:Math.abs(s)};
+    case 'wave':   return {lean:0, armA:-2.4+0.6*s, armB:0.3, legA:0.1, legB:-0.1, prop:null, pa:0};
+    case 'stir':   return {lean:0.2, armA:0.9+0.35*s, armB:0.5, legA:0.1, legB:-0.1, prop:'pot', pa:ph*6.283};
+    default:       return {lean:0.1, armA:-0.5+1.2*Math.abs(s), armB:-0.5+1.2*Math.abs(c), legA:0.1, legB:-0.1, prop:'cloth', pa:s};
+  }
+}
+function limb(x,y,ang,len){ const x2 = x+Math.sin(ang)*len, y2 = y+Math.cos(ang)*len; g.moveTo(x,y); g.lineTo(x2,y2); return [x2,y2]; }
+function drawFigure(f, ph, size, ink, freeze){
+  const P = figurePose(f.chore, ph);
+  g.save(); g.strokeStyle = ink; g.fillStyle = ink; g.lineCap = 'round'; g.lineWidth = size*0.09;
+  const hipY = -size*0.45; const shoulderLen = size*0.42;
+  g.rotate(P.lean*0.5);
+  g.beginPath();
+  limb(0,hipY,P.legA,-size*0.45*-1); // legs go down (positive y)
+  limb(0,hipY,P.legB,size*0.45);
+  const sx = Math.sin(P.lean)*shoulderLen*0.3, sy = hipY - shoulderLen;
+  g.moveTo(0,hipY); g.lineTo(sx,sy);
+  const [ax,ay] = limb(sx,sy+size*0.05,Math.PI-P.armA, size*0.36);
+  const [bx,by] = limb(sx,sy+size*0.05,Math.PI-P.armB, size*0.34);
+  g.stroke();
+  g.beginPath(); g.arc(sx+size*0.03, sy-size*0.14, size*0.12, 0, Math.PI*2); g.fill();
+  // props
+  g.lineWidth = size*0.06; g.beginPath();
+  if (P.prop==='jug'){ g.save(); g.translate(ax,ay); g.rotate(P.pa); g.rect(-size*0.07,-size*0.05,size*0.14,size*0.18); g.restore(); g.stroke();
+    if (P.pa>1.3 && !freeze){ g.beginPath(); g.setLineDash([size*0.04,size*0.05]); g.moveTo(ax+size*0.1,ay+size*0.1); g.lineTo(ax+size*0.12,ay+size*0.5); g.stroke(); g.setLineDash([]); }
+    if (freeze){ g.beginPath(); g.moveTo(ax+size*0.1,ay+size*0.1); g.lineTo(ax+size*0.12,ay+size*0.5); g.stroke(); } }
+  else if (P.prop==='broom'){ g.moveTo(ax,ay); g.lineTo(ax+Math.sin(P.pa)*size*0.5, ay+size*0.45); g.stroke(); g.beginPath(); g.moveTo(ax+Math.sin(P.pa)*size*0.5-size*0.1, ay+size*0.45); g.lineTo(ax+Math.sin(P.pa)*size*0.5+size*0.1, ay+size*0.45); g.stroke(); }
+  else if (P.prop==='cradle'){ g.save(); g.translate(size*0.35,-size*0.05); g.rotate(P.pa); g.arc(0,0,size*0.18,0.15,Math.PI-0.15); g.restore(); g.stroke(); }
+  else if (P.prop==='sheet'){ g.moveTo(-size*0.6, sy-size*0.25); g.lineTo(size*0.6, sy-size*0.25); g.stroke(); g.globalAlpha*=0.6; g.beginPath(); g.moveTo(ax,ay); g.quadraticCurveTo((ax+bx)/2, ay+size*(0.3+0.12*P.pa), bx, by); g.lineTo(bx,by+size*0.2); g.lineTo(ax,ay+size*0.2); g.closePath(); g.fill(); }
+  else if (P.prop==='table'){ g.moveTo(size*0.15,-size*0.42); g.lineTo(size*0.7,-size*0.42); g.moveTo(size*0.62,-size*0.42); g.lineTo(size*0.62,0); g.stroke(); g.beginPath(); g.ellipse(size*0.38,-size*0.47,size*0.12*(1+0.3*P.pa),size*0.06*(1-0.3*P.pa),0,0,Math.PI*2); g.fill(); }
+  else if (P.prop==='pot'){ g.rect(size*0.25,-size*0.35,size*0.32,size*0.22); g.stroke(); g.beginPath(); g.moveTo(ax,ay); g.lineTo(size*0.41+Math.cos(P.pa)*size*0.08, -size*0.38); g.stroke(); }
+  else if (P.prop==='cloth'){ g.moveTo(ax,ay); g.lineTo(bx,by); g.stroke(); }
+  g.restore();
+}
+
+function hsl(h,s,l,a){ return `hsla(${h},${s}%,${l}%,${a})`; }
+let lastNow = performance.now(), dust = [];
+for (let i=0;i<140;i++) dust.push({x:Math.random(), y:Math.random(), z:Math.random()});
+
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt = Math.min(64, now - lastNow); lastNow = now;
+  if ((idleT += dt) > 3000 && playing) bar.classList.add('idle');
+  const live = ctx && buffer && playing;
+  if (live){ analyse(now, dt); updateStates(now, dt); }
+  else { F.rms *= 0.95; F.onset = false; }
+
+  // physics
+  const beat = A.beat || 0.6;
+  const omega = (2*Math.PI/SLOTS) / beat * (live?1:0.15);
+  drumAngle += omega * timeScale * dt/1000;
+  tilt += ((F.stereo||0)*0.9 - tilt) * 0.05;
+  const targetHue = 20 + Math.min(1, Math.log2(1+(F.centroid||0)/400)/4)*200; hueC += (targetHue - hueC)*0.05;
+  strobe *= A.fermata ? 1 : Math.pow(0.0025, dt/1000);
+  if (A.fermata) strobe = Math.max(strobe, A.fermataAmt);
+  burn += ((A.fermata?1:0) - burn) * Math.min(1, dt/400);
+  slamAmt *= Math.pow(0.02, dt/1000); slamFlash *= Math.pow(0.01, dt/1000); crackFlash *= Math.pow(0.03, dt/1000); dropAmt *= Math.pow(0.05, dt/1000);
+  for (const f of figs){
+    // spring toward gravity pull (slam)
+    const target = slamAmt;
+    f.vel += ((target - f.pull)*90 - f.vel*12) * dt/1000 * timeScale;
+    f.pull += f.vel * dt/1000 * Math.max(0.0, timeScale);
+    f.bounce *= Math.pow(0.08, dt/1000);
+  }
+  const soloF = soloIdx>=0 ? figs[soloIdx] : null;
+  if (soloF){ soloF.free = A.soloAmt; soloF.freeX = Math.sin(now/1300)*0.5; soloF.freeY = A.soloAmt; }
+  for (const f of figs) if (f!==soloF) f.free *= 0.95;
+
+  // ------------- render
+  const cx = W/2, cy = H/2 + H*0.02, R = Math.min(W,H)*0.36;
+  g.fillStyle = '#050406'; g.fillRect(0,0,W,H);
+  const lum = 0.08 + strobe*0.55*(0.35+0.65*Math.min(1,A.steady*1.4+A.fermataAmt));
+  const sh = burn>0.05 ? hueC*(1-burn) + 50*burn : hueC, ss = 70*(1-burn*0.95);
+  // room glow
+  const rg = g.createRadialGradient(cx,cy,R*0.2,cx,cy,Math.max(W,H)*0.75);
+  rg.addColorStop(0, hsl(sh,ss,10+lum*40, 0.9)); rg.addColorStop(1, hsl(sh,ss*0.5,2,1));
+  g.fillStyle = rg; g.fillRect(0,0,W,H);
+  // dust motes (freeze in fermata)
+  g.fillStyle = hsl(sh,30,80,0.25+lum*0.4);
+  for (const d of dust){ d.y -= 0.00004*dt*(0.3+d.z)*timeScale; if (d.y<0) d.y+=1; g.fillRect(d.x*W, d.y*H, 1+d.z*1.5, 1+d.z*1.5); }
+
+  g.save(); g.translate(cx,cy);
+  g.rotate(tilt*0.35); g.scale(1, 0.86 - Math.abs(tilt)*0.12);
+  // drum base
+  g.beginPath(); g.arc(0,0,R*1.12,0,Math.PI*2); g.fillStyle = 'rgba(18,12,10,0.95)'; g.fill();
+  g.lineWidth = 2; g.strokeStyle = hsl(30,30,30+lum*30,0.6); g.stroke();
+  // inner floor
+  const fg = g.createRadialGradient(0,0,0,0,0,R*0.75); fg.addColorStop(0, hsl(sh,ss,8+lum*45,1)); fg.addColorStop(1,'rgba(8,6,6,1)');
+  g.beginPath(); g.arc(0,0,R*0.72,0,Math.PI*2); g.fillStyle = fg; g.fill();
+  // gravity indicator: arrow in centre
+  if (A.gravity){ g.save(); g.rotate(A.gravity.dir + drumAngle*0); g.strokeStyle = hsl(sh,60,60,0.15+slamFlash*0.7); g.lineWidth = 1.5+slamFlash*4; g.beginPath(); g.arc(0,0,R*0.12*(1+slamFlash*0.8),0,Math.PI*2); g.stroke(); g.restore(); }
+
+  // slots + figures
+  const step = 2*Math.PI/SLOTS;
+  for (let i=0;i<SLOTS;i++){
+    const f = figs[i];
+    const ang = drumAngle + i*step;
+    // slit
+    g.save(); g.rotate(ang);
+    g.fillStyle = 'rgba(0,0,0,0.9)'; g.fillRect(R*1.0, -R*0.012, R*0.11, R*0.024);
+    g.restore();
+    // figure phase: advances only when strobe fires (globalFrame)
+    const fr = (globalFrame + f.phaseOff) % FRAMES; const ph = fr / FRAMES;
+    // gravity: pulled toward centre with direction bias
+    const bias = 1 + 0.45*Math.cos(ang - slamDir);
+    let rr = R*0.88 - f.pull*R*0.32*bias + f.bounce*Math.sin(now/60)*R*0.03 - dropAmt*R*0.05*Math.sin(i+now/90);
+    let fx = Math.cos(ang)*rr, fy = Math.sin(ang)*rr, rot = ang + Math.PI/2;
+    if (f.free>0.01){ // floats outward against gravity
+      const ex = rr + f.free*R*0.55; fx = Math.cos(ang + f.freeX*0.3)*ex; fy = Math.sin(ang + f.freeX*0.3)*ex; rot += Math.sin(now/900)*0.6*f.free;
+    }
+    const size = R*0.15 * (1 + f.free*0.5);
+    const facing = Math.cos(ang - WINDOW_ANGLE); // brighter near the viewing window
+    const vis = 0.12 + lum*1.4*(0.55+0.45*facing) + f.free*0.6;
+    const ink = burn>0.3 ? hsl(45,20,92,Math.min(1,vis+0.4)) : hsl(sh, 45, 55+lum*40, Math.min(1, vis));
+    g.save(); g.translate(fx,fy); g.rotate(rot);
+    if (f.free>0.01){ g.shadowColor = hsl(sh,80,70,0.8); g.shadowBlur = 18*f.free; }
+    // motion smear when not steady (zoetrope fails without strobe)
+    if (!A.fermata && strobe<0.2 && live){ g.globalAlpha = 0.35; drawFigure(f, ((fr+1)%FRAMES)/FRAMES, size, ink, false); g.globalAlpha = 1; g.translate(size*0.08,0); }
+    drawFigure(f, ph, size, ink, A.fermata);
+    g.restore();
+  }
+
+  // rim + cracks
+  g.lineWidth = R*0.035; g.strokeStyle = hsl(28,35,18+lum*22,1);
+  g.beginPath(); g.arc(0,0,R*1.06,0,Math.PI*2); g.stroke();
+  for (const c of cracks){
+    const a = c.a + drumAngle; const r = rng(c.seed);
+    g.save(); g.rotate(a);
+    const age = Math.min(1, (Date.now()-c.born)/60000);
+    g.strokeStyle = hsl(40, 15, 85 - age*35, 0.85); g.lineWidth = 1.2;
+    g.beginPath(); let x = R*1.04, y = 0; g.moveTo(x - R*0.03, y);
+    const segs = 4 + Math.floor(c.s*6);
+    for (let k=0;k<segs;k++){ x += (r()-0.3)*R*0.018; y += (r()-0.5)*R*0.04 + R*0.012*(k%2?1:-1); g.lineTo(x + (r()-0.5)*R*0.04, y); }
+    // branch
+    g.moveTo(R*1.06, 0); g.lineTo(R*1.06 + r()*R*0.06, (r()-0.5)*R*0.08*c.s); g.stroke();
+    g.restore();
+  }
+  // viewing window slit (top)
+  g.save(); g.rotate(WINDOW_ANGLE); g.strokeStyle = hsl(sh,60,70,0.2+strobe*0.6); g.lineWidth = 2;
+  g.beginPath(); g.arc(0,0,R*1.15, -step*0.6, step*0.6); g.stroke(); g.restore();
+  g.restore();
+
+  // strobe flash / burn / crack flash overlays
+  if (strobe>0.02){ g.fillStyle = burn>0.3 ? `rgba(255,252,240,${0.05+burn*0.16})` : hsl(sh,80,70,strobe*0.07); g.fillRect(0,0,W,H); }
+  if (crackFlash>0.02){ g.fillStyle = `rgba(255,255,255,${crackFlash*0.25})`; g.fillRect(0,0,W,H); }
+  // vignette
+  const vg = g.createRadialGradient(cx,cy,Math.min(W,H)*0.35,cx,cy,Math.max(W,H)*0.7); vg.addColorStop(0,'rgba(0,0,0,0)'); vg.addColorStop(1,'rgba(0,0,0,0.75)');
+  g.fillStyle = vg; g.fillRect(0,0,W,H);
+
+  // UI text
+  if (buffer && !seeking){ const t = curTime(); $('seek').value = Math.round(t/buffer.duration*1000); $('time').textContent = fmt(t)+' / '+fmt(buffer.duration); }
+  stateEl.textContent = !live ? (buffer ? 'paused' : '') : A.fermata ? 'fermata' : soloIdx>=0 && A.soloAmt>0.3 ? 'solo' : slamFlash>0.5 ? 'the motif knocks' : '';
+  if (showHud && live){
+    hud.textContent =
+      `track    ${trackName}\n`+
+      `tempo    ${A.bpm.toFixed(1)} bpm  steady ${(A.steady*100|0)}%\n`+
+      `rms      ${F.rms.toFixed(3)}  flux ${F.flux.toFixed(2)} / thr ${(F.thr||0).toFixed(2)}\n`+
+      `bands    ${[F.sub,F.bass,F.mid,F.high].map(v=>v.toFixed(2)).join(' ')}\n`+
+      `centroid ${F.centroid|0} Hz  flat ${F.flatness.toFixed(2)}\n`+
+      `pitch    ${F.pitch? (F.pitch|0)+' Hz':'-'}  chroma ${F.pc>=0?NOTE[F.pc]:'-'}\n`+
+      `motifs   ${A.motifs.size}  gravity ${A.gravity? 'x'+A.gravity.n+' str '+A.gravity.strength.toFixed(2):'none'}  knocks ${A.motifCount}\n`+
+      `cracks   ${cracks.length}  stereo ${(F.stereo||0).toFixed(2)}  timeScale ${timeScale.toFixed(2)}`;
+  } else if (showHud) hud.textContent = 'space play/pause · ←/→ seek · d demo · o open · m mend cracks · h hud · f fullscreen';
+}
+function fmt(s){ s = Math.max(0,s|0); return (s/60|0)+':'+String(s%60).padStart(2,'0'); }
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

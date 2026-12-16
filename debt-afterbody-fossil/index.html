@@ -1,0 +1,826 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Debt Afterbody</title>
+<style>
+  html,body{margin:0;height:100%;background:#03040a;overflow:hidden;font-family:"Iowan Old Style","Palatino Linotype",Georgia,serif;color:#cfd6e6}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #overlay{position:fixed;left:0;right:0;top:34%;text-align:center;pointer-events:none;transition:opacity 2.4s ease}
+  #overlay h1{font-weight:400;letter-spacing:.42em;font-size:clamp(28px,5vw,64px);margin:0;color:#e9eefc;text-shadow:0 0 30px rgba(120,160,255,.35)}
+  #overlay p{margin:.9em 0 0;font-style:italic;opacity:.7;font-size:clamp(13px,1.4vw,17px)}
+  #ui{position:fixed;left:0;right:0;bottom:0;padding:14px 20px;display:flex;gap:10px;align-items:center;background:linear-gradient(transparent,rgba(0,0,0,.6));transition:opacity .6s}
+  button{background:rgba(255,255,255,.05);color:#cfd6e6;border:1px solid rgba(255,255,255,.14);border-radius:3px;padding:6px 12px;font:inherit;font-size:13px;cursor:pointer;letter-spacing:.06em}
+  button:hover{background:rgba(255,255,255,.12)}
+  #seek{flex:1;accent-color:#d9a24a}
+  #time{font-size:12px;opacity:.7;min-width:92px;text-align:right;font-variant-numeric:tabular-nums}
+  #ledger{position:fixed;right:18px;top:18px;width:230px;max-height:62vh;overflow:hidden;font-size:12px;line-height:1.55;color:#b9b2a0;border-left:1px solid rgba(217,162,74,.25);padding-left:12px;transition:opacity .5s}
+  #ledger .h{letter-spacing:.3em;font-size:10px;opacity:.6;margin-bottom:6px}
+  #ledger div.e{opacity:.85;white-space:nowrap}
+  #ledger div.e b{color:#e8c37a;font-weight:400}
+  #ledger div.u{color:#d98c3a}
+  #status{position:fixed;left:20px;top:18px;font-size:11px;letter-spacing:.15em;opacity:.55;line-height:1.7}
+  #drop{position:fixed;inset:0;border:2px dashed rgba(217,162,74,.5);display:none;pointer-events:none}
+  #help{position:fixed;left:20px;bottom:60px;font-size:11px;opacity:0;transition:opacity .4s;line-height:1.7;background:rgba(0,0,0,.5);padding:8px 12px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="overlay"><h1>DEBT AFTERBODY</h1><p>drop a song, or press D for the demo &mdash; watch what it owes, and what it never repays</p></div>
+<div id="status"></div>
+<div id="ledger"><div class="h">LEDGER</div><div id="entries"></div></div>
+<div id="drop"></div>
+<div id="help">Space play/pause &middot; &larr;/&rarr; seek 5s &middot; D demo &middot; O open file &middot; L ledger &middot; F fullscreen &middot; X forget fossil &middot; H help</div>
+<div id="ui">
+  <button id="bDemo">Demo</button>
+  <button id="bOpen">Open</button>
+  <button id="bPlay">Play</button>
+  <input id="seek" type="range" min="0" max="1000" value="0">
+  <span id="time">0:00 / 0:00</span>
+  <input id="file" type="file" accept="audio/*,.flac,.mp3,.wav,.ogg,.m4a" style="display:none">
+</div>
+<script>
+"use strict";
+// ---------------------------------------------------------------------------
+// constants & helpers
+// ---------------------------------------------------------------------------
+const PC_NAMES = ["C","D♭","D","E♭","E","F","G♭","G","A♭","A","B♭","B"];
+const FIFTHS_POS = (pc) => (pc * 7) % 12;               // position on circle of fifths
+const pcAngle = (pc) => FIFTHS_POS(pc) / 12 * Math.PI * 2 - Math.PI / 2;
+const KS_MAJ = [6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88];
+const KS_MIN = [6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17];
+const clamp = (x,a,b) => x < a ? a : x > b ? b : x;
+const lerp = (a,b,t) => a + (b - a) * t;
+const smooth = (e0,e1,x) => { const t = clamp((x - e0) / (e1 - e0), 0, 1); return t * t * (3 - 2 * t); };
+function corr(a, b) {
+  const n = a.length; let ma = 0, mb = 0;
+  for (let i = 0; i < n; i++) { ma += a[i]; mb += b[i]; }
+  ma /= n; mb /= n;
+  let num = 0, da = 0, db = 0;
+  for (let i = 0; i < n; i++) { const x = a[i] - ma, y = b[i] - mb; num += x * y; da += x * x; db += y * y; }
+  return da > 1e-12 && db > 1e-12 ? num / Math.sqrt(da * db) : 0;
+}
+function rot(profile, k) { const o = new Array(12); for (let i = 0; i < 12; i++) o[(i + k) % 12] = profile[i]; return o; }
+function triad(root, minor, dim) {
+  const t = new Array(12).fill(0);
+  t[root % 12] = 1; t[(root + (minor || dim ? 3 : 4)) % 12] = 1; t[(root + (dim ? 6 : 7)) % 12] = 1;
+  return t;
+}
+function fmt(t) { t = Math.max(0, t | 0); return (t / 60 | 0) + ":" + String(t % 60).padStart(2, "0"); }
+// value noise for turbulence
+const NP = new Float32Array(512); for (let i = 0; i < 512; i++) NP[i] = Math.random() * 2 - 1;
+function noise1(x) { const i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f); return lerp(NP[i & 511], NP[(i + 1) & 511], u); }
+
+// ---------------------------------------------------------------------------
+// audio graph
+// ---------------------------------------------------------------------------
+let actx = null, analyser, anL, anR, inGain, splitter;
+let buffer = null, srcNode = null, startedAt = 0, offset = 0, playing = false, trackName = "";
+let freqData, timeData, prevMag, tdL, tdR;
+const FFT = 4096;
+function ensureAudio() {
+  if (actx) return;
+  actx = new (window.AudioContext || window.webkitAudioContext)();
+  inGain = actx.createGain();
+  analyser = actx.createAnalyser(); analyser.fftSize = FFT; analyser.smoothingTimeConstant = 0.55;
+  splitter = actx.createChannelSplitter(2);
+  anL = actx.createAnalyser(); anR = actx.createAnalyser(); anL.fftSize = anR.fftSize = 1024;
+  inGain.connect(analyser); analyser.connect(actx.destination);
+  inGain.connect(splitter); splitter.connect(anL, 0); splitter.connect(anR, 1);
+  freqData = new Float32Array(analyser.frequencyBinCount);
+  timeData = new Float32Array(FFT);
+  prevMag = new Float32Array(analyser.frequencyBinCount);
+  tdL = new Float32Array(1024); tdR = new Float32Array(1024);
+}
+function curTime() { return playing ? actx.currentTime - startedAt : offset; }
+function stopSrc() { if (srcNode) { srcNode.onended = null; try { srcNode.stop(); } catch (e) {} srcNode.disconnect(); srcNode = null; } }
+function play() {
+  if (!buffer) return;
+  if (actx.state === "suspended") actx.resume();
+  stopSrc();
+  if (offset >= buffer.duration - 0.05) offset = 0;
+  const n = actx.createBufferSource(); n.buffer = buffer; n.connect(inGain);
+  n.onended = () => { if (srcNode === n) { playing = false; offset = buffer.duration; srcNode = null; onTrackEnd(); updatePlayBtn(); } };
+  n.start(0, offset); startedAt = actx.currentTime - offset; srcNode = n; playing = true; updatePlayBtn();
+}
+function pause() { if (!playing) return; offset = curTime(); stopSrc(); playing = false; updatePlayBtn(); }
+function toggle() { if (!buffer) { startDemo(); return; } playing ? pause() : play(); }
+function seek(t) { if (!buffer) return; const was = playing; stopSrc(); playing = false; offset = clamp(t, 0, buffer.duration - 0.01); creature.calmSeek(); if (was) play(); }
+
+async function loadBuffer(buf, name) {
+  if (buffer && curTime() > 8 && !creature.fossilSaved) creature.fossilize(); // leaving a song early still leaves a fossil
+  stopSrc(); playing = false; offset = 0;
+  buffer = buf; trackName = name;
+  creature.newSong();
+  hideOverlaySoon();
+  play();
+}
+async function loadFile(file) {
+  ensureAudio();
+  setStatus("decoding " + file.name + " ...");
+  try {
+    const ab = await file.arrayBuffer();
+    const buf = await actx.decodeAudioData(ab);
+    loadBuffer(buf, file.name.replace(/\.[^.]+$/, ""));
+  } catch (e) { setStatus("could not decode " + file.name); }
+}
+
+// ---------------------------------------------------------------------------
+// demo synthesis (OfflineAudioContext, ~60 s, C major, 100 bpm)
+// ---------------------------------------------------------------------------
+async function synthDemo() {
+  const SR = 44100, LEN = 60;
+  const oc = new OfflineAudioContext(2, SR * LEN, SR);
+  const master = oc.createGain(); master.gain.value = 0.8;
+  const comp = oc.createDynamicsCompressor(); comp.threshold.value = -16; comp.ratio.value = 3;
+  master.connect(comp); comp.connect(oc.destination);
+  const verbIn = oc.createGain(); verbIn.gain.value = 0.25;
+  const conv = oc.createConvolver();
+  const ir = oc.createBuffer(2, SR * 2.2, SR);
+  for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 3); }
+  conv.buffer = ir; verbIn.connect(conv); conv.connect(master);
+  const noiseBuf = oc.createBuffer(1, SR, SR); { const d = noiseBuf.getChannelData(0); for (let i = 0; i < SR; i++) d[i] = Math.random() * 2 - 1; }
+  const mf = (m) => 440 * Math.pow(2, (m - 69) / 12);
+  const BEAT = 0.6, BAR = 2.4;
+
+  function tone(t, m, dur, type, g, pan, cutoff, rev) {
+    const o = oc.createOscillator(); o.type = type; o.frequency.value = mf(m);
+    const o2 = oc.createOscillator(); o2.type = type; o2.frequency.value = mf(m); o2.detune.value = 7;
+    const f = oc.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = cutoff || 2400; f.Q.value = 0.7;
+    const e = oc.createGain(); e.gain.setValueAtTime(0, t);
+    const a = Math.min(0.03, dur * 0.3);
+    e.gain.linearRampToValueAtTime(g, t + a);
+    e.gain.setTargetAtTime(g * 0.7, t + a, dur * 0.4);
+    e.gain.setTargetAtTime(0, t + dur, 0.08);
+    const p = oc.createStereoPanner(); p.pan.value = pan || 0;
+    o.connect(f); o2.connect(f); f.connect(e); e.connect(p); p.connect(master);
+    if (rev) { const s = oc.createGain(); s.gain.value = rev; e.connect(s); s.connect(verbIn); }
+    o.start(t); o2.start(t); o.stop(t + dur + 0.6); o2.stop(t + dur + 0.6);
+  }
+  function kick(t, g) {
+    const o = oc.createOscillator(); o.frequency.setValueAtTime(140, t); o.frequency.exponentialRampToValueAtTime(42, t + 0.12);
+    const e = oc.createGain(); e.gain.setValueAtTime(g, t); e.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
+    o.connect(e); e.connect(master); o.start(t); o.stop(t + 0.4);
+  }
+  function hit(t, g, hp, dur, pan) {
+    const s = oc.createBufferSource(); s.buffer = noiseBuf;
+    const f = oc.createBiquadFilter(); f.type = "highpass"; f.frequency.value = hp;
+    const e = oc.createGain(); e.gain.setValueAtTime(g, t); e.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    const p = oc.createStereoPanner(); p.pan.value = pan || 0;
+    s.connect(f); f.connect(e); e.connect(p); p.connect(master); s.start(t, Math.random() * 0.5); s.stop(t + dur + 0.05);
+  }
+  const I = [60,64,67], vi = [57,60,64], IV = [53,57,60], V = [55,59,62], V7 = [55,59,62,65], ii = [50,53,57,62];
+  const CLUSTER = [61,67,71,72];  // Db G B C : tritone + minor 2nd, dissonance
+  // [bar, chord, bassRoot, level]
+  const prog = [
+    [0,I,36,.5],[1,vi,33,.5],[2,IV,29,.5],[3,V,31,.5],
+    [4,I,36,.6],[5,vi,33,.6],[6,IV,29,.6],[7,V7,31,.6],
+    [8,CLUSTER,37,.7],[9,I,36,.6],
+    // bar 10 silence (24.0 - 26.4)
+    [11,vi,33,.6],[12,IV,29,.6],[13,I,36,.6],[14,V,31,.65],
+    [15,ii,26,.65],[16,IV,29,.7],[17,V7,31,.75],[18,V7,31,.85],[19,V7,31,.95],
+    [20,I,36,1],[21,V,31,1],[22,vi,33,1],[23,IV,29,1],[24,I,36,.8]
+  ];
+  for (const [bar, ch, root, lv] of prog) {
+    const t = bar * BAR, held = bar >= 17 && bar <= 19;
+    const dur = bar === 24 ? 3.4 : BAR;
+    ch.forEach((m, i) => tone(t, m, dur * 0.98, "sawtooth", 0.045 * lv, (i - 1.5) * 0.3, held ? 1200 + (bar - 16) * 700 : 1500, 0.6));
+    // bass: root on 1 and 3, octave pushes
+    tone(t, root, BEAT * 1.6, "triangle", 0.22 * lv, 0, 600);
+    tone(t + BEAT * 2, root, BEAT * 1.4, "triangle", 0.2 * lv, 0, 600);
+    if (bar >= 4) tone(t + BEAT * 3.5, root + 12, BEAT * 0.45, "triangle", 0.12 * lv, 0, 700);
+  }
+  // drums
+  for (let bar = 4; bar < 25; bar++) {
+    if (bar === 10 || (bar === 9 && false)) continue;
+    const t = bar * BAR, lv = bar >= 20 ? 1 : bar >= 15 ? 0.8 : 0.65;
+    const held = bar >= 17 && bar <= 19;
+    if (bar === 24) { kick(t, 0.9); hit(t, 0.25, 6000, 1.5); continue; }
+    for (let b = 0; b < 4; b++) {
+      if (held) {
+        // syncopation: kicks pushed onto the off-beats against the beat
+        if (b === 0) kick(t, 0.7 * lv);
+        kick(t + (b + 0.5) * BEAT, 0.75 * lv);
+        hit(t + (b + 0.75) * BEAT, 0.12 * lv, 7000, 0.05, 0.3);
+        hit(t + (b + 0.5) * BEAT, 0.3 * lv, 1800, 0.12);
+      } else {
+        if (b === 0 || b === 2) kick(t + b * BEAT, 0.9 * lv);
+        if (b === 1 || b === 3) hit(t + b * BEAT, 0.35 * lv, 1500, 0.16);
+        hit(t + b * BEAT, 0.08 * lv, 8000, 0.04, -0.3);
+        hit(t + (b + 0.5) * BEAT, 0.06 * lv, 8000, 0.04, 0.3);
+      }
+    }
+    if (bar === 19) for (let k = 0; k < 8; k++) hit(t + BAR - BEAT + k * BEAT / 8, 0.1 + k * 0.04, 1200, 0.08); // fill into the downbeat
+  }
+  // melody motif (eighths), repeats and varies
+  const motif = [72,74,76,79,76,74,72,null];
+  function playMotif(bar, transpose, invert, lv) {
+    motif.forEach((m, i) => {
+      if (m == null) return;
+      let n = invert ? 2 * 72 - m : m;
+      tone(bar * BAR + i * BEAT / 2 * 1.0 + (i >= 4 ? BEAT * 0 : 0), n + transpose, BEAT * 0.45, "square", 0.05 * lv, 0.25, 3000, 0.4);
+    });
+  }
+  playMotif(4, 0, false, 1); playMotif(5, -3, false, 1); playMotif(6, 0, true, 1); playMotif(7, 2, false, 1);
+  tone(8 * BAR, 73, BAR, "square", 0.05, 0.25, 2500, 0.5);       // Db against the cluster
+  tone(9 * BAR, 72, BAR, "square", 0.05, 0.25, 2500, 0.5);       // resolves to C
+  playMotif(11, 4, false, 1); playMotif(12, 0, true, 1); playMotif(13, 7, false, 1); playMotif(14, 2, true, 1);
+  playMotif(15, 5, false, 1.1); playMotif(16, 4, true, 1.1);
+  // the long held leading tone over the dominant: B then F, straining
+  tone(17 * BAR, 83, BAR * 1.5, "square", 0.055, 0.2, 3200, 0.6);
+  tone(17 * BAR + BAR * 1.5, 77, BAR * 1.5, "square", 0.06, 0.2, 3400, 0.6);
+  tone(19 * BAR, 83, BAR, "square", 0.07, 0.2, 3800, 0.6);
+  // the downbeat: home
+  tone(20 * BAR, 84, BAR * 0.9, "square", 0.07, 0.2, 4000, 0.7);
+  playMotif(21, 7, false, 1.2); playMotif(22, 4, true, 1.2); playMotif(23, 0, false, 1.2);
+  tone(24 * BAR, 72, 3.2, "square", 0.05, 0.2, 2500, 0.8);
+  return oc.startRendering();
+}
+let demoBuf = null, demoBusy = false;
+async function startDemo() {
+  ensureAudio(); if (actx.state === "suspended") actx.resume();
+  if (demoBusy) return;
+  if (!demoBuf) { demoBusy = true; setStatus("composing demo ..."); try { demoBuf = await synthDemo(); } finally { demoBusy = false; } }
+  loadBuffer(demoBuf, "demo — a debt in C");
+}
+
+// ---------------------------------------------------------------------------
+// feature extraction
+// ---------------------------------------------------------------------------
+const F = {
+  sub:0, bass:0, mid:0, high:0, rms:0, rmsSlow:0, flux:0, centroid:0, pitch:0, pitchPC:-1, pitchHeld:0,
+  chroma:new Float32Array(12), chromaSlow:new Float64Array(12), keyChroma:new Float64Array(12),
+  tonic:0, minor:false, keyConf:0,
+  hDebt:0, rDebt:0, mDebt:0, total:0, domMatch:0, width:0, balance:0
+};
+const ONSET_N = 400;              // ~6.6 s of flux at 60 fps
+const onsetHist = new Float32Array(ONSET_N); const onsetTime = new Float64Array(ONSET_N); let onsetIdx = 0;
+let tempo = { lag: 0, period: 0.6, phase: 0, conf: 0 }, lastTempoT = 0;
+const debtHist = [];               // [time, hDebt]
+let pitchHeldPC = -1, pitchHeldSince = 0;
+
+function analyse(now) {
+  analyser.getFloatFrequencyData(freqData);
+  analyser.getFloatTimeDomainData(timeData);
+  anL.getFloatTimeDomainData(tdL); anR.getFloatTimeDomainData(tdR);
+  const sr = actx.sampleRate, bins = freqData.length, hz = sr / FFT;
+  let sub = 0, bass = 0, mid = 0, high = 0, flux = 0, cNum = 0, cDen = 0;
+  const chroma = new Float32Array(12);
+  let pk = 0, pkBin = 0;
+  for (let k = 1; k < bins; k++) {
+    const db = freqData[k];
+    const m = db < -140 ? 0 : Math.pow(10, db / 20);
+    const f = k * hz;
+    const d = m - prevMag[k]; if (d > 0) flux += d; prevMag[k] = m;
+    if (f < 60) sub += m * m; else if (f < 250) bass += m * m; else if (f < 2000) mid += m * m; else high += m * m;
+    cNum += f * m; cDen += m;
+    if (f > 55 && f < 4200) {
+      const midi = 12 * Math.log2(f / 440) + 69;
+      const pc = ((Math.round(midi) % 12) + 12) % 12;
+      // weight toward the bin's nearness to the semitone centre
+      const w = 1 - Math.abs(midi - Math.round(midi)) * 0.8;
+      chroma[pc] += m * m * w;
+    }
+    if (f > 150 && f < 1600 && m > pk) { pk = m; pkBin = k; }
+  }
+  let sq = 0; for (let i = 0; i < timeData.length; i++) sq += timeData[i] * timeData[i];
+  const rms = Math.sqrt(sq / timeData.length);
+  let lr = 0, ll = 0, rr = 0; for (let i = 0; i < 1024; i++) { lr += tdL[i] * tdR[i]; ll += tdL[i] * tdL[i]; rr += tdR[i] * tdR[i]; }
+  F.width = lerp(F.width, 1 - (ll + rr > 1e-9 ? lr / Math.sqrt(ll * rr + 1e-12) : 1), 0.05);
+  F.balance = lerp(F.balance, ll + rr > 1e-9 ? (rr - ll) / (rr + ll) : 0, 0.05);
+  const norm = (x) => Math.sqrt(x) * 4;
+  F.sub = lerp(F.sub, norm(sub), 0.3); F.bass = lerp(F.bass, norm(bass), 0.3); F.mid = lerp(F.mid, norm(mid), 0.3); F.high = lerp(F.high, norm(high) * 3, 0.3);
+  F.rms = lerp(F.rms, rms, 0.25); F.rmsSlow = lerp(F.rmsSlow, rms, 0.01);
+  F.flux = flux; F.centroid = lerp(F.centroid, cDen > 0 ? cNum / cDen : 0, 0.1);
+  // dominant pitch with parabolic interpolation
+  if (pk > 0.0005 && pkBin > 1) {
+    const a = prevMag[pkBin - 1], b = pk, c = prevMag[pkBin + 1];
+    const p = 0.5 * (a - c) / (a - 2 * b + c || 1);
+    F.pitch = (pkBin + p) * hz;
+    F.pitchPC = ((Math.round(12 * Math.log2(F.pitch / 440) + 69) % 12) + 12) % 12;
+  } else F.pitchPC = -1;
+  // chroma: normalise, smooth
+  let cmax = 0; for (let i = 0; i < 12; i++) cmax = Math.max(cmax, chroma[i]);
+  const silent = rms < 0.004;
+  for (let i = 0; i < 12; i++) {
+    const v = cmax > 0 ? chroma[i] / cmax : 0;
+    F.chroma[i] = lerp(F.chroma[i], v, 0.25);
+    F.chromaSlow[i] = lerp(F.chromaSlow[i], v, 0.08);
+    if (!silent) F.keyChroma[i] = F.keyChroma[i] * 0.997 + v * 0.003;   // slow (~5 s) key memory
+  }
+  // key: Krumhansl correlation over 24 keys
+  let best = -2, bt = 0, bm = false, second = -2;
+  for (let k = 0; k < 12; k++) {
+    const cM = corr(F.keyChroma, rot(KS_MAJ, k)), cm = corr(F.keyChroma, rot(KS_MIN, k));
+    for (const [cv, mn] of [[cM, false], [cm, true]]) {
+      if (cv > best) { second = best; best = cv; bt = k; bm = mn; } else if (cv > second) second = cv;
+    }
+  }
+  // hysteresis: only move tonic when the new key clearly wins
+  if (bt !== F.tonic || bm !== F.minor) {
+    const curC = corr(F.keyChroma, rot(F.minor ? KS_MIN : KS_MAJ, F.tonic));
+    if (best - curC > 0.06) { F.tonic = bt; F.minor = bm; }
+  }
+  F.keyConf = best;
+  // harmonic debt
+  if (silent) {
+    F.hDebt = lerp(F.hDebt, 0, 0.05); F.domMatch = 0;
+  } else {
+    const t = F.tonic;
+    const cT = corr(F.chromaSlow, triad(t, F.minor));
+    const cV = corr(F.chromaSlow, triad(t + 7, false));
+    const cVii = corr(F.chromaSlow, triad(t + 11, false, true));
+    F.domMatch = Math.max(cV, cVii);
+    const bonus = Math.max(0, F.domMatch - 0.35) * 0.6;
+    const raw = clamp((1 - cT) / 1.4 + bonus, 0, 1.2);
+    F.hDebt = lerp(F.hDebt, raw, 0.2);
+  }
+  // rhythmic debt: autocorrelation tempo grid, off-beat vs on-beat flux
+  onsetHist[onsetIdx] = flux; onsetTime[onsetIdx] = now; onsetIdx = (onsetIdx + 1) % ONSET_N;
+  if (now - lastTempoT > 0.5) { lastTempoT = now; estimateTempo(); }
+  if (tempo.conf > 0.1) {
+    const ph = ((now - tempo.phase) / tempo.period) % 1;
+    const p = ph < 0 ? ph + 1 : ph;
+    const onBeat = Math.min(p, 1 - p) < 0.12;
+    const offBeat = Math.abs(p - 0.5) < 0.2 || Math.abs(p - 0.25) < 0.08 || Math.abs(p - 0.75) < 0.08;
+    F._on = (F._on || 0.001) * 0.985 + (onBeat ? flux : 0);
+    F._off = (F._off || 0) * 0.985 + (offBeat && !onBeat ? flux : 0);
+    F.rDebt = lerp(F.rDebt, clamp(F._off / (F._on + F._off + 1e-6) * 1.6 - 0.35, 0, 1), 0.05);
+  } else F.rDebt = lerp(F.rDebt, 0, 0.02);
+  // melodic debt: distance of held top pitch from tonic (circle of fifths), grows while held
+  if (F.pitchPC >= 0 && !silent) {
+    if (F.pitchPC !== pitchHeldPC) { pitchHeldPC = F.pitchPC; pitchHeldSince = now; }
+    F.pitchHeld = now - pitchHeldSince;
+    let d = Math.abs(FIFTHS_POS(F.pitchPC) - FIFTHS_POS(F.tonic)); d = Math.min(d, 12 - d) / 6;
+    if (F.pitchPC === (F.tonic + 11) % 12) d = Math.max(d, 0.85);   // leading tone always pulls hard
+    F.mDebt = lerp(F.mDebt, d * smooth(0.15, 1.6, F.pitchHeld), 0.06);
+  } else { F.mDebt = lerp(F.mDebt, 0, 0.04); pitchHeldPC = -1; }
+  F.total = clamp(F.hDebt * 0.6 + F.rDebt * 0.25 + F.mDebt * 0.3, 0, 1.3);
+  debtHist.push([now, F.hDebt]); while (debtHist.length && now - debtHist[0][0] > 0.32) debtHist.shift();
+}
+function estimateTempo() {
+  const N = ONSET_N, x = new Float32Array(N);
+  let mean = 0;
+  for (let i = 0; i < N; i++) { x[i] = onsetHist[(onsetIdx + i) % N]; mean += x[i]; }
+  mean /= N; for (let i = 0; i < N; i++) x[i] = Math.max(0, x[i] - mean);
+  const dt = (onsetTime[(onsetIdx + N - 1) % N] - onsetTime[onsetIdx]) / (N - 1);
+  if (!(dt > 0.005 && dt < 0.1)) return;
+  const minL = Math.max(2, Math.round(0.3 / dt)), maxL = Math.min(N / 2 | 0, Math.round(1.0 / dt));
+  let e0 = 0; for (let i = 0; i < N; i++) e0 += x[i] * x[i];
+  if (e0 < 1e-9) { tempo.conf *= 0.8; return; }
+  let bestL = 0, bv = -1;
+  for (let L = minL; L <= maxL; L++) {
+    let s = 0; for (let i = L; i < N; i++) s += x[i] * x[i - L];
+    s *= (1 + 0.15 * Math.exp(-Math.pow(Math.log2(L * dt / 0.55), 2)));  // gentle prior near ~110 bpm
+    if (s > bv) { bv = s; bestL = L; }
+  }
+  const period = bestL * dt;
+  // phase: comb of onsets
+  let bp = 0, bpv = -1;
+  for (let ph = 0; ph < bestL; ph++) {
+    let s = 0; for (let i = N - 1 - ph; i >= 0; i -= bestL) s += x[i];
+    if (s > bpv) { bpv = s; bp = ph; }
+  }
+  const lastT = onsetTime[(onsetIdx + N - 1) % N];
+  tempo.period = lerp(tempo.period, period, 0.5); tempo.phase = lastT - bp * dt; tempo.conf = clamp(bv / e0, 0, 1);
+}
+
+// ---------------------------------------------------------------------------
+// the creature
+// ---------------------------------------------------------------------------
+const FOSSIL_KEY = "debt-afterbody-fossil-v1";
+const creature = {
+  x: 0, y: 0, vx: 0, vy: 0, r: 80,
+  threads: [], scars: [], attractors: [], amber: [],
+  strain: 0, relief: 0, brace: 0, ripple: 0, resolveCooldown: 0, ghost: { x: 0, y: 0, a: 0 },
+  fossilSaved: false, songStart: 0, lastLedger: 0, endFade: 0,
+  init() {
+    this.threads = [];
+    for (let pc = 0; pc < 12; pc++) this.threads.push({ pc, len: 0, target: 0, held: 0, snap: 0, bend: 0, ax: 0, ay: 0, age: 0, peak: 0 });
+  },
+  newSong() {
+    // last song's unpaid debts become permanent attractors
+    this.loadFossil();
+    this.scars = []; this.amber = []; this.fossilSaved = false; this.endFade = 0;
+    this.threads.forEach(t => { t.len = 0; t.target = 0; t.held = 0; t.peak = 0; });
+    this.strain = 0; this.relief = 0;
+    F.keyChroma.fill(1 / 12); debtHist.length = 0;
+    clearLedger(); ledger("— " + trackName + " —", "h2");
+    if (this.attractors.length) ledger(this.attractors.length + " old debt" + (this.attractors.length > 1 ? "s" : "") + " still pulling", "u");
+  },
+  calmSeek() { this.threads.forEach(t => { t.len *= 0.3; t.held = 0; }); debtHist.length = 0; },
+  loadFossil() {
+    try {
+      const s = JSON.parse(localStorage.getItem(FOSSIL_KEY) || "null");
+      if (s && Array.isArray(s.debts)) {
+        this.attractors = s.debts.map(d => ({ pc: d.chromaBin | 0, age: +d.age || 0, tension: +d.tension || 0, gen: (s.gen || 0) }));
+        this.oldScars = Array.isArray(s.scars) ? s.scars.slice(0, 60) : [];
+      } else { this.attractors = []; this.oldScars = []; }
+    } catch (e) { this.attractors = []; this.oldScars = []; }
+  },
+  fossilize() {
+    // unpaid debts turn to amber; save to localStorage
+    const debts = [];
+    this.threads.forEach(t => {
+      const unpaid = Math.max(t.len, t.peak * 0.5);
+      if (unpaid > 0.12) {
+        debts.push({ chromaBin: t.pc, age: +t.held.toFixed(2), tension: +unpaid.toFixed(3) });
+        this.amber.push({ pc: t.pc, len: t.len || unpaid, t: 0 });
+        ledger(PC_NAMES[t.pc] + " never paid — amber", "u");
+      }
+    });
+    // keep older attractors too (decayed) so debts accumulate across songs
+    this.attractors.forEach(a => {
+      if (!debts.some(d => d.chromaBin === a.pc) && a.tension * 0.6 > 0.1)
+        debts.push({ chromaBin: a.pc, age: +(a.age + 1).toFixed(2), tension: +(a.tension * 0.6).toFixed(3) });
+    });
+    const scars = this.scars.slice(-40).map(s => ({ a: +s.a.toFixed(3), d: +s.d.toFixed(3), w: +s.w.toFixed(2) }));
+    try { localStorage.setItem(FOSSIL_KEY, JSON.stringify({ when: Date.now(), song: trackName, debts, scars, gen: (this.attractors[0] ? this.attractors[0].gen + 1 : 1) })); } catch (e) {}
+    this.fossilSaved = true;
+    if (!debts.length) ledger("all debts settled — nothing fossilised", "e");
+  },
+  resolve(now, drop) {
+    // cadence lands: threads snap home, body exhales, scars mark the spot
+    const strong = this.threads.filter(t => t.len > 0.08).sort((a, b) => b.len - a.len);
+    const big = this.strain > 0.42 || strong.length >= 5;
+    const payer = PC_NAMES[F.tonic] + (F.minor ? "m" : "");
+    const debtors = strong.slice(0, 2).map(t => PC_NAMES[t.pc]);
+    if (debtors.length && now - this.lastLedger > 0.4) {
+      ledger("<b>" + payer + "</b> paid " + debtors.join(" & ") + (big ? " — in full" : ""), "e");
+      this.lastLedger = now;
+    }
+    if (big) {
+      // signature: the ring of scars
+      const n = 14 + Math.round(this.strain * 10);
+      for (let i = 0; i < n; i++) this.scars.push({ a: i / n * Math.PI * 2 + Math.random() * 0.1, d: 0.98, w: 0.6 + this.strain, born: now, ring: true });
+    }
+    strong.forEach(t => {
+      this.scars.push({ a: pcAngle(t.pc) + (Math.random() - 0.5) * 0.25, d: 0.88 + Math.random() * 0.12, w: 0.4 + t.len, born: now });
+      t.snap = Math.max(t.snap, t.len); t.len = 0; t.held = 0; t.peak = 0;
+    });
+    this.relief = Math.min(1.5, this.relief + 0.4 + this.strain * 1.2 + drop * 0.5);
+    this.ripple = 1;
+    this.strain *= 0.15;
+    if (this.scars.length > 260) this.scars.splice(0, this.scars.length - 260);
+  },
+  update(dt, now, W, H) {
+    const s = Math.min(W, H);
+    this.r = s * 0.12 * (1 + F.rmsSlow * 1.2);
+    // drift: gently home toward centre, nudged by stereo balance
+    const tx = W * 0.47 + F.balance * W * 0.06, ty = H * 0.5;
+    this.vx += (tx - this.x) * 0.6 * dt; this.vy += (ty - this.y) * 0.6 * dt;
+    this.vx *= Math.pow(0.2, dt); this.vy *= Math.pow(0.2, dt);
+    this.x += this.vx * dt; this.y += this.vy * dt;
+    // resolution point: the empty place at the tonic's angle
+    const ga = pcAngle(F.tonic);
+    this.ghost.a = ga;
+    const gd = this.r * (2.3 + this.strain * 0.9);
+    this.ghost.x = lerp(this.ghost.x || this.x, this.x + Math.cos(ga) * gd, 0.05);
+    this.ghost.y = lerp(this.ghost.y || this.y, this.y + Math.sin(ga) * gd, 0.05);
+    // thread targets per pitch class
+    const inTriad = triad(F.tonic, F.minor);
+    const domT = triad(F.tonic + 7, false);
+    const playingSound = F.rms > 0.004;
+    let sum = 0, n = 0;
+    for (const t of this.threads) {
+      const c = F.chroma[t.pc];
+      let tgt = 0;
+      if (playingSound) {
+        const outsider = inTriad[t.pc] ? 0.12 : 1;
+        tgt = c * c * outsider * F.hDebt * 1.5;
+        if (domT[t.pc]) tgt += c * Math.max(0, F.domMatch - 0.3) * 0.9;           // dominant bonus
+        if (t.pc === F.pitchPC) tgt += F.mDebt * 0.7;                              // melodic debt
+        if (F.pitchPC >= 0 && t.pc === F.pitchPC) tgt += F.rDebt * 0.35;          // syncopation pushes the sung line
+        else tgt += F.rDebt * c * 0.25;
+      }
+      // fossil attractors pull threads of their bin
+      for (const a of this.attractors) if (a.pc === t.pc) tgt += a.tension * 0.25 * (playingSound ? 1 : 0.3);
+      // debts accumulate while held: unresolved threads keep stretching
+      if (tgt > 0.1) t.held += dt; else t.held = Math.max(0, t.held - dt * 2);
+      const grow = 1 + Math.min(1.2, t.held * 0.22);
+      t.target = clamp(tgt * grow, 0, 1.6);
+      const rate = t.target > t.len ? 1.6 : 0.35 * (1 + (1 - F.rms * 8));  // debts linger; calms slowly heal
+      t.len += (t.target - t.len) * clamp(rate * dt, 0, 1);
+      t.peak = Math.max(t.peak * Math.pow(0.97, dt * 60), t.len);
+      t.snap = Math.max(0, t.snap - dt * 2.2);
+      if (t.len > 0.05) { sum += t.len; n++; }
+    }
+    const strainTarget = clamp(sum / 4, 0, 1.4);
+    this.strain = lerp(this.strain, strainTarget, clamp(dt * 1.5, 0, 1));
+    // storms and calms
+    this.brace = lerp(this.brace, smooth(0.08, 0.3, F.rms), clamp(dt * 3, 0, 1));
+    if (F.rms < 0.02 && playingSound === false) this.scars.forEach(sc => sc.w = Math.max(0.25, sc.w - dt * 0.02));
+    this.relief = Math.max(0, this.relief - dt * 0.6);
+    this.ripple = Math.max(0, this.ripple - dt * 0.7);
+    // resolution detection: drop > 0.35 in 300ms
+    this.resolveCooldown -= dt;
+    if (debtHist.length > 2 && this.resolveCooldown <= 0) {
+      let mx = 0; for (const d of debtHist) mx = Math.max(mx, d[1]);
+      const drop = mx - F.hDebt;
+      if (drop > 0.35 && playingSound) { this.resolve(now, drop); this.resolveCooldown = 0.9; debtHist.length = 0; }
+    }
+    if (this.amber.length) this.amber.forEach(a => a.t = Math.min(1, a.t + dt * 0.5));
+  }
+};
+creature.init();
+
+// ---------------------------------------------------------------------------
+// rendering
+// ---------------------------------------------------------------------------
+const cv = document.getElementById("c"), g = cv.getContext("2d");
+let W = 0, H = 0, DPR = 1;
+const FS = 4;                                   // metaball field downscale
+const field = document.createElement("canvas"), fg = field.getContext("2d");
+let img = null;
+const motes = [];
+function resize() {
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR; g.setTransform(DPR, 0, 0, DPR, 0, 0);
+  field.width = Math.ceil(W / FS); field.height = Math.ceil(H / FS);
+  img = fg.createImageData(field.width, field.height);
+  if (!creature.x) { creature.x = W * 0.47; creature.y = H * 0.5; }
+  motes.length = 0; for (let i = 0; i < 140; i++) motes.push({ x: Math.random() * W, y: Math.random() * H, z: Math.random(), s: Math.random() });
+}
+addEventListener("resize", resize); resize();
+
+function threadGeom(t, now) {
+  const c = creature, a0 = pcAngle(t.pc);
+  // pull of old fossil attractors: bend toward their stones
+  let bend = 0;
+  for (const at of c.attractors) {
+    let da = pcAngle(at.pc) - a0; da = Math.atan2(Math.sin(da), Math.cos(da));
+    if (Math.abs(da) > 0.01) bend += Math.sign(da) * at.tension * 0.35 * Math.exp(-Math.abs(da));
+  }
+  const L = t.len * c.r * 2.4 * (1 - c.brace * 0.25);
+  const ang = a0 + bend + noise1(now * 0.7 + t.pc * 13) * 0.06 * (1 + c.brace * 3);
+  const bx = c.x + Math.cos(ang) * c.r * 0.7, by = c.y + Math.sin(ang) * c.r * 0.7;
+  let ex = c.x + Math.cos(ang) * (c.r * 0.9 + L), ey = c.y + Math.sin(ang) * (c.r * 0.9 + L);
+  // the signature: under strain every thread strains toward the single empty point
+  const pull = smooth(0.15, 0.9, c.strain) * 0.85;
+  ex = lerp(ex, c.ghost.x, pull * Math.min(1, t.len * 1.3)); ey = lerp(ey, c.ghost.y, pull * Math.min(1, t.len * 1.3));
+  const mx = (bx + ex) / 2 + Math.cos(ang) * L * 0.25, my = (by + ey) / 2 + Math.sin(ang) * L * 0.25;
+  return { bx, by, ex, ey, mx, my, ang, L };
+}
+
+function drawField(now, hue) {
+  const c = creature, fw = field.width, fh = field.height, d = img.data;
+  const balls = [];
+  // body: core blob stretched toward the resolution point under strain
+  const gdx = Math.cos(c.ghost.a), gdy = Math.sin(c.ghost.a);
+  const stretch = c.strain * 0.55 * (1 - c.brace * 0.3);
+  const breathe = 1 + Math.sin(now * 1.3) * 0.03 + c.relief * 0.08 * Math.sin(now * 9) + c.ripple * 0.12 * Math.sin(now * 14);
+  const turb = 0.03 + F.rms * 1.4 + c.brace * 0.15;
+  for (let i = 0; i < 7; i++) {
+    const a = i / 7 * Math.PI * 2 + now * 0.2;
+    const rr = c.r * 0.35 * (1 + noise1(now * (0.8 + turb * 3) + i * 7) * turb * 1.4);
+    balls.push([c.x + Math.cos(a) * rr + gdx * stretch * c.r * 0.6, c.y + Math.sin(a) * rr + gdy * stretch * c.r * 0.6, c.r * 0.55 * breathe]);
+  }
+  balls.push([c.x - gdx * stretch * c.r * 0.3, c.y - gdy * stretch * c.r * 0.3, c.r * 0.6 * breathe]);
+  if (stretch > 0.05) balls.push([c.x + gdx * c.r * (0.6 + stretch * 1.4), c.y + gdy * c.r * (0.6 + stretch * 1.4), c.r * (0.3 + stretch * 0.2)]);
+  // ferrofluid spikes along the threads
+  for (const t of c.threads) {
+    if (t.len < 0.04) continue;
+    const q = threadGeom(t, now);
+    const k = Math.min(1, t.len);
+    for (let j = 1; j <= 4; j++) {
+      const f = j / 5 * 0.55;
+      const px = lerp(q.bx, q.ex, f), py = lerp(q.by, q.ey, f);
+      balls.push([px, py, c.r * (0.3 - j * 0.05) * (0.4 + k * 0.6)]);
+    }
+  }
+  // spike noise from high band
+  const spikes = Math.round(F.high * 6 + c.brace * 6);
+  for (let i = 0; i < spikes; i++) {
+    const a = noise1(now * 0.3 + i * 31) * 7 + i;
+    balls.push([c.x + Math.cos(a) * c.r * 0.95, c.y + Math.sin(a) * c.r * 0.95, c.r * 0.12]);
+  }
+  // colour temperature from centroid: cool cyan (dark) to warm rose (bright)
+  const warm = smooth(500, 4500, F.centroid);
+  const cr = lerp(70, 255, warm), cgc = lerp(170, 150, warm), cb = lerp(255, 120, warm);
+  const nb = balls.length;
+  const bx = new Float32Array(nb), by = new Float32Array(nb), br = new Float32Array(nb);
+  for (let i = 0; i < nb; i++) { bx[i] = balls[i][0] / FS; by[i] = balls[i][1] / FS; br[i] = (balls[i][2] / FS) ** 2; }
+  const x0 = Math.max(0, ((c.x - c.r * 6) / FS) | 0), x1 = Math.min(fw, ((c.x + c.r * 6) / FS) | 0);
+  const y0 = Math.max(0, ((c.y - c.r * 6) / FS) | 0), y1 = Math.min(fh, ((c.y + c.r * 6) / FS) | 0);
+  d.fill(0);
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      let v = 0;
+      for (let i = 0; i < nb; i++) { const dx = x - bx[i], dy = y - by[i]; v += br[i] / (dx * dx + dy * dy + 0.5); }
+      if (v < 0.35) continue;
+      const o = (y * fw + x) * 4;
+      const inside = smooth(0.9, 1.05, v);
+      const rim = Math.exp(-Math.pow((v - 1) * 5, 2));
+      const glow = smooth(0.35, 1, v) * 0.25;
+      const deep = smooth(1.2, 4, v);
+      const L = rim * 1.0 + inside * (0.18 + deep * 0.12) + glow;
+      d[o] = Math.min(255, cr * L + rim * 60); d[o + 1] = Math.min(255, cgc * L + rim * 60); d[o + 2] = Math.min(255, cb * L + rim * 60);
+      d[o + 3] = Math.min(255, 255 * (glow + inside * 0.55 + rim * 0.6));
+    }
+  }
+  fg.putImageData(img, 0, 0);
+  g.save(); g.imageSmoothingEnabled = true; g.globalCompositeOperation = "lighter";
+  g.drawImage(field, 0, 0, fw * FS, fh * FS);
+  g.restore();
+}
+
+function drawThread(q, t, now, col, alpha, width) {
+  g.beginPath(); g.moveTo(q.bx, q.by); g.quadraticCurveTo(q.mx, q.my, q.ex, q.ey);
+  g.strokeStyle = col.replace("A", (alpha * 0.18).toFixed(3)); g.lineWidth = width * 6; g.stroke();
+  g.strokeStyle = col.replace("A", alpha.toFixed(3)); g.lineWidth = width; g.stroke();
+}
+
+let lastT = performance.now() / 1000;
+function frame() {
+  requestAnimationFrame(frame);
+  const now = performance.now() / 1000;
+  const dt = Math.min(0.05, now - lastT); lastT = now;
+  if (actx && buffer) analyse(now);
+  creature.update(dt, now, W, H);
+  const c = creature;
+  // background: storm darkens and churns, calm clears
+  g.globalCompositeOperation = "source-over";
+  g.fillStyle = "rgba(3,4,10," + (0.35 + c.brace * 0.2) + ")"; g.fillRect(0, 0, W, H);
+  const vg = g.createRadialGradient(c.x, c.y, 0, c.x, c.y, Math.max(W, H) * 0.7);
+  vg.addColorStop(0, "rgba(30,40,80," + (0.06 + c.relief * 0.06) + ")"); vg.addColorStop(1, "rgba(0,0,0,0)");
+  g.fillStyle = vg; g.fillRect(0, 0, W, H);
+  // motes: storm wind
+  g.fillStyle = "rgba(180,190,230,0.35)";
+  for (const m of motes) {
+    m.x += (1 + c.brace * 30 * m.z + F.bass * 4) * dt * 12 * (0.3 + m.z); m.y += Math.sin(now * 0.3 + m.s * 10) * dt * 6;
+    if (m.x > W) { m.x = 0; m.y = Math.random() * H; }
+    g.fillRect(m.x, m.y, 1 + m.z, 1 + m.z * (c.brace * 3));
+  }
+  // circle of fifths: faint compass
+  const R = c.r * 3.3;
+  g.font = "11px Georgia"; g.textAlign = "center"; g.textBaseline = "middle";
+  for (let pc = 0; pc < 12; pc++) {
+    const a = pcAngle(pc), isT = pc === F.tonic;
+    g.fillStyle = isT ? "rgba(230,200,140,0.55)" : "rgba(160,170,200," + (0.12 + F.chroma[pc] * 0.25) + ")";
+    g.fillText(PC_NAMES[pc] + (isT && F.minor ? "m" : ""), c.x + Math.cos(a) * R, c.y + Math.sin(a) * R);
+  }
+  // fossil attractors: amber stones from the previous song
+  for (const at of c.attractors) {
+    const a = pcAngle(at.pc), rr = R * 0.88;
+    const sx = c.x + Math.cos(a) * rr, sy = c.y + Math.sin(a) * rr;
+    const sz = 4 + at.tension * 10;
+    const gr = g.createRadialGradient(sx, sy, 0, sx, sy, sz * 3);
+    gr.addColorStop(0, "rgba(230,150,50,0.5)"); gr.addColorStop(1, "rgba(230,150,50,0)");
+    g.fillStyle = gr; g.beginPath(); g.arc(sx, sy, sz * 3, 0, 7); g.fill();
+    g.fillStyle = "rgba(200,120,40,0.9)"; g.beginPath();
+    for (let k = 0; k < 6; k++) { const aa = k / 6 * 7 + at.pc; const rk = sz * (0.7 + 0.3 * NP[(k + at.pc * 7) & 511]); k ? g.lineTo(sx + Math.cos(aa) * rk, sy + Math.sin(aa) * rk) : g.moveTo(sx + Math.cos(aa) * rk, sy + Math.sin(aa) * rk); }
+    g.closePath(); g.fill();
+    g.strokeStyle = "rgba(220,140,50," + (0.08 + at.tension * 0.15) + ")"; g.setLineDash([2, 6]);
+    g.beginPath(); g.moveTo(sx, sy); g.lineTo(c.x + Math.cos(a) * c.r, c.y + Math.sin(a) * c.r); g.stroke(); g.setLineDash([]);
+  }
+  // the empty point where the resolution should land
+  const gp = smooth(0.05, 0.6, c.strain);
+  if (gp > 0.01) {
+    g.strokeStyle = "rgba(240,220,170," + (0.15 + gp * 0.5) + ")"; g.lineWidth = 1;
+    const pr = 6 + gp * 10 + Math.sin(now * 6) * gp * 3;
+    g.beginPath(); g.arc(c.ghost.x, c.ghost.y, pr, 0, 7); g.stroke();
+    g.beginPath(); g.arc(c.ghost.x, c.ghost.y, pr * 2.2, 0, 7); g.strokeStyle = "rgba(240,220,170," + gp * 0.12 + ")"; g.stroke();
+  }
+  // body
+  drawField(now, 0);
+  // laser threads
+  g.globalCompositeOperation = "lighter"; g.lineCap = "round";
+  const warm = smooth(500, 4500, F.centroid);
+  for (const t of c.threads) {
+    if (t.len > 0.03) {
+      const q = threadGeom(t, now);
+      const k = Math.min(1, t.len);
+      const strainHue = smooth(0.4, 1.2, t.len);                    // white-hot as debt grows
+      const r = lerp(120 + warm * 120, 255, strainHue), gg = lerp(200, 230, strainHue), b = lerp(255, 200, strainHue);
+      const jitter = smooth(0.8, 1.4, t.len) * 1.5;
+      if (jitter > 0) { q.ex += (Math.random() - 0.5) * jitter * 3; q.ey += (Math.random() - 0.5) * jitter * 3; }
+      drawThread(q, t, now, "rgba(" + (r | 0) + "," + (gg | 0) + "," + (b | 0) + ",A)", 0.35 + k * 0.6, 0.8 + k * 1.6);
+      g.fillStyle = "rgba(255,240,220," + (0.3 + k * 0.6) + ")"; g.beginPath(); g.arc(q.ex, q.ey, 1.5 + k * 2, 0, 7); g.fill();
+    }
+    if (t.snap > 0.02) {                                             // snapping home
+      const a = pcAngle(t.pc), L = t.snap * c.r * 2.4 * (t.snap / 1.6);
+      g.strokeStyle = "rgba(255,250,235," + t.snap * 0.8 + ")"; g.lineWidth = 2;
+      g.beginPath(); g.moveTo(c.x + Math.cos(a) * c.r * 0.8, c.y + Math.sin(a) * c.r * 0.8);
+      g.lineTo(c.x + Math.cos(a) * (c.r * 0.9 + L), c.y + Math.sin(a) * (c.r * 0.9 + L)); g.stroke();
+    }
+  }
+  // relief ripple rings
+  if (c.ripple > 0) {
+    for (let k = 0; k < 3; k++) {
+      const rp = (1 - c.ripple) + k * 0.12;
+      g.strokeStyle = "rgba(200,230,255," + Math.max(0, c.ripple * (0.5 - k * 0.15)) + ")"; g.lineWidth = 2 - k * 0.5;
+      g.beginPath(); g.arc(c.x, c.y, c.r * (1 + rp * 1.8), 0, 7); g.stroke();
+    }
+  }
+  g.globalCompositeOperation = "source-over";
+  // scars: calcified marks on the body (old ones from the fossil first)
+  const drawScar = (sc, old) => {
+    const a = sc.a + Math.sin(now * 0.2) * 0.01, rr = c.r * sc.d * (1 + c.relief * 0.04 * Math.sin(now * 8));
+    const sx = c.x + Math.cos(a) * rr, sy = c.y + Math.sin(a) * rr;
+    const fresh = old ? 0 : Math.max(0, 1 - (now - sc.born) / 2.5);
+    g.save(); g.translate(sx, sy); g.rotate(a);
+    g.fillStyle = old ? "rgba(200,140,70,0.35)" : "rgba(" + (225 + fresh * 30) + "," + (220 + fresh * 35) + "," + (205 + fresh * 50) + "," + (0.55 + fresh * 0.4) + ")";
+    const w = 2 + sc.w * 3 + fresh * 4;
+    g.beginPath(); g.moveTo(-w * 0.3, -w); g.lineTo(w * 0.35, -w * 0.2); g.lineTo(-w * 0.2, w * 0.3); g.lineTo(w * 0.25, w); g.lineTo(-w * 0.4, w * 0.2); g.closePath(); g.fill();
+    if (fresh > 0) { g.strokeStyle = "rgba(255,255,255," + fresh * 0.6 + ")"; g.lineWidth = 1; g.beginPath(); g.arc(0, 0, w * 2.5 * (1 - fresh) + 3, 0, 7); g.stroke(); }
+    g.restore();
+  };
+  if (c.oldScars) for (const sc of c.oldScars) drawScar(sc, true);
+  for (const sc of c.scars) drawScar(sc, false);
+  // amber: unpaid debts turned to stone at the end of a track
+  for (const am of c.amber) {
+    const a = pcAngle(am.pc), L = Math.max(0.3, am.len) * c.r * 2.2;
+    const steps = 9;
+    for (let k = 0; k < steps; k++) {
+      const f = k / steps; if (f > am.t * 1.2) break;
+      const px = c.x + Math.cos(a) * (c.r * 0.9 + L * f), py = c.y + Math.sin(a) * (c.r * 0.9 + L * f);
+      const sz = (1 - f) * 7 + 2;
+      g.fillStyle = "rgba(" + (210 - f * 40 | 0) + "," + (130 - f * 30 | 0) + ",40," + (0.85 * am.t) + ")";
+      g.beginPath(); g.ellipse(px, py, sz * 1.2, sz * 0.8, a, 0, 7); g.fill();
+      g.fillStyle = "rgba(255,220,150," + 0.3 * am.t + ")"; g.beginPath(); g.arc(px - sz * 0.3, py - sz * 0.3, sz * 0.3, 0, 7); g.fill();
+    }
+  }
+  // tension meter (left edge)
+  const mh = H * 0.35, mx = 22, my = H * 0.5 - mh / 2;
+  g.fillStyle = "rgba(255,255,255,0.05)"; g.fillRect(mx, my, 3, mh);
+  const parts = [[F.hDebt, "rgba(140,190,255,0.8)", "H"], [F.rDebt, "rgba(255,150,120,0.8)", "R"], [F.mDebt, "rgba(240,220,150,0.8)", "M"]];
+  parts.forEach(([v, col, l], i) => {
+    g.fillStyle = col; const hh = clamp(v, 0, 1.2) / 1.2 * mh; g.fillRect(mx + 8 + i * 8, my + mh - hh, 3, hh);
+    g.fillStyle = "rgba(200,200,220,0.4)"; g.font = "9px Georgia"; g.fillText(l, mx + 9.5 + i * 8, my + mh + 10);
+  });
+  g.fillStyle = "rgba(240,220,170,0.8)"; const sh = clamp(c.strain, 0, 1.4) / 1.4 * mh; g.fillRect(mx, my + mh - sh, 3, sh);
+  updateUI();
+}
+
+// ---------------------------------------------------------------------------
+// ledger, UI, input
+// ---------------------------------------------------------------------------
+const entries = document.getElementById("entries"), statusEl = document.getElementById("status");
+function ledger(html, cls) {
+  const d = document.createElement("div"); d.className = cls === "h2" ? "e" : cls; d.innerHTML = html;
+  if (cls === "h2") d.style.cssText = "opacity:.5;font-style:italic;margin:4px 0";
+  const tt = buffer ? fmt(curTime()) + "  " : "";
+  if (cls === "e" && buffer) d.innerHTML = '<span style="opacity:.4">' + tt + "</span>" + html;
+  entries.prepend(d);
+  while (entries.children.length > 40) entries.lastChild.remove();
+}
+function clearLedger() { entries.innerHTML = ""; }
+function setStatus(s) { statusEl.textContent = s; }
+function onTrackEnd() {
+  if (!creature.fossilSaved) creature.fossilize();
+  ledger("the song ends; " + creature.amber.length + " debt" + (creature.amber.length === 1 ? "" : "s") + " turned to amber", "u");
+}
+const seekEl = document.getElementById("seek"), timeEl = document.getElementById("time"), playBtn = document.getElementById("bPlay");
+let seeking = false;
+seekEl.addEventListener("input", () => { seeking = true; if (buffer) timeEl.textContent = fmt(seekEl.value / 1000 * buffer.duration) + " / " + fmt(buffer.duration); });
+seekEl.addEventListener("change", () => { seeking = false; if (buffer) seek(seekEl.value / 1000 * buffer.duration); });
+function updatePlayBtn() { playBtn.textContent = playing ? "Pause" : "Play"; }
+let uiTick = 0;
+function updateUI() {
+  if (++uiTick % 6) return;
+  if (buffer && !seeking) {
+    const t = curTime(); seekEl.value = String(Math.round(t / buffer.duration * 1000));
+    timeEl.textContent = fmt(t) + " / " + fmt(buffer.duration);
+  }
+  if (buffer) setStatus(trackName.toUpperCase() + "\n");
+  if (buffer) statusEl.innerHTML = trackName + "<br>home " + PC_NAMES[F.tonic] + (F.minor ? " minor" : " major") +
+    " &middot; " + (tempo.conf > 0.1 ? Math.round(60 / tempo.period) + " bpm" : "—") +
+    "<br>strain " + creature.strain.toFixed(2) + (creature.brace > 0.5 ? " &middot; storm" : F.rms < 0.01 ? " &middot; calm" : "") +
+    (creature.attractors.length ? "<br><span style='color:#d98c3a'>" + creature.attractors.length + " fossil debts pulling</span>" : "");
+}
+document.getElementById("bDemo").onclick = startDemo;
+document.getElementById("bOpen").onclick = () => document.getElementById("file").click();
+document.getElementById("file").onchange = (e) => { const f = e.target.files[0]; if (f) loadFile(f); e.target.value = ""; };
+playBtn.onclick = () => { ensureAudio(); toggle(); };
+const dropEl = document.getElementById("drop");
+addEventListener("dragover", (e) => { e.preventDefault(); dropEl.style.display = "block"; });
+addEventListener("dragleave", (e) => { if (e.target === document.documentElement || !e.relatedTarget) dropEl.style.display = "none"; });
+addEventListener("drop", (e) => { e.preventDefault(); dropEl.style.display = "none"; const f = e.dataTransfer.files[0]; if (f) loadFile(f); });
+const helpEl = document.getElementById("help"), ledgerEl = document.getElementById("ledger");
+addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT" && e.target.type !== "range") return;
+  const k = e.key.toLowerCase();
+  if (k === " ") { e.preventDefault(); ensureAudio(); toggle(); }
+  else if (k === "arrowleft") { e.preventDefault(); seek(curTime() - 5); }
+  else if (k === "arrowright") { e.preventDefault(); seek(curTime() + 5); }
+  else if (k === "d") startDemo();
+  else if (k === "o") document.getElementById("file").click();
+  else if (k === "l") ledgerEl.style.opacity = ledgerEl.style.opacity === "0" ? "1" : "0";
+  else if (k === "f") { if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen().catch(() => {}); }
+  else if (k === "x") { try { localStorage.removeItem(FOSSIL_KEY); } catch (er) {} creature.attractors = []; creature.oldScars = []; ledger("fossil forgotten", "u"); }
+  else if (k === "h") helpEl.style.opacity = helpEl.style.opacity === "1" ? "0" : "1";
+});
+let overlayHidden = false;
+function hideOverlaySoon() { if (overlayHidden) return; overlayHidden = true; setTimeout(() => document.getElementById("overlay").style.opacity = "0", 2500); }
+setTimeout(hideOverlaySoon, 9000);
+// idle UI fade
+let idleT = 0; const uiEl = document.getElementById("ui");
+addEventListener("mousemove", () => { uiEl.style.opacity = "1"; clearTimeout(idleT); idleT = setTimeout(() => { if (playing) uiEl.style.opacity = "0.15"; }, 3000); });
+creature.loadFossil();
+if (creature.attractors.length) setStatus(creature.attractors.length + " debts remembered from the last song");
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

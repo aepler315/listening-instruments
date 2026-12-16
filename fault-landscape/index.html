@@ -1,0 +1,886 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Fault Landscape</title>
+<style>
+  html,body{margin:0;height:100%;background:#05060a;color:#dcd6c6;font-family:Georgia,'Times New Roman',serif;overflow:hidden}
+  canvas#c{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #intro{position:fixed;left:0;right:0;top:30%;text-align:center;pointer-events:none;transition:opacity 2.5s ease}
+  #intro h1{font-weight:normal;letter-spacing:.22em;font-size:clamp(24px,3.8vw,50px);margin:0;color:#f1ead6;text-shadow:0 0 28px rgba(255,220,170,.35)}
+  #intro p{font-style:italic;opacity:.72;margin:12px auto 0;font-size:15px;max-width:720px;line-height:1.5}
+  #panel{position:fixed;left:14px;top:14px;width:330px;font-family:system-ui,sans-serif;font-size:11.5px;line-height:1.45;background:rgba(8,9,15,.6);border:1px solid rgba(255,255,255,.08);border-radius:6px;padding:9px 11px;backdrop-filter:blur(4px)}
+  #panel h3{margin:6px 0 3px;font:600 10px system-ui;letter-spacing:.14em;text-transform:uppercase;opacity:.55}
+  #panel h3:first-child{margin-top:0}
+  #panel .sh{color:#fff;letter-spacing:.16em;font-size:10px}
+  #panel .dim{opacity:.55}
+  #panel .log{font-family:Consolas,'Courier New',monospace;font-size:10.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #bar{position:fixed;left:0;right:0;bottom:0;display:flex;gap:8px;align-items:center;padding:9px 14px;background:linear-gradient(transparent,rgba(0,0,0,.8));font-family:system-ui,sans-serif;font-size:12px}
+  button{background:rgba(255,255,255,.06);color:#e7e3d8;border:1px solid rgba(255,255,255,.15);border-radius:4px;padding:5px 10px;cursor:pointer;font:inherit;white-space:nowrap}
+  button:hover{background:rgba(255,255,255,.14)}
+  #seek{flex:1;min-width:80px;accent-color:#e9d9b0}
+  #time{min-width:88px;text-align:right;opacity:.7;font-variant-numeric:tabular-nums}
+  #help{opacity:.45;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:34vw}
+  #drop{position:fixed;inset:0;border:2px dashed rgba(240,220,170,.5);display:none;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="intro"><h1>THE FAULT LANDSCAPE</h1><p>Whose Fault Was the Chorus animates the bodies. The Interstice Commons exposes its bridges in the moon, and each exposure sets how complex the mountains are. The Causal Vivarium sends canopy sounds into the clouds, water sounds into the rivers and soil sounds into the ground. Drop a song or press Demo.</p></div>
+<div id="panel"></div>
+<div id="bar">
+  <button id="open">Open</button><input type="file" id="file" accept="audio/*,.flac" hidden>
+  <button id="demo">Demo</button><button id="play">Play</button>
+  <input type="range" id="seek" min="0" max="1000" value="0"><span id="time">0:00 / 0:00</span>
+  <button id="capBtn">Exposure 1 s</button><button id="ptsBtn">Dancer 5 pt</button><button id="lblBtn">Labels</button><button id="saveBtn">Save overview</button>
+  <span id="help">space play · ←/→ seek · C exposure · P dancer points · L labels · S save · R reset grudges · H panel</span>
+</div>
+<div id="drop"></div>
+<script>
+'use strict';
+// ====================================================================== helpers
+const $=id=>document.getElementById(id);
+const clamp=(x,a,b)=>x<a?a:x>b?b:x, lerp=(a,b,t)=>a+(b-a)*t, smooth=t=>t*t*(3-2*t);
+const rgba=(c,a)=>`rgba(${c[0]|0},${c[1]|0},${c[2]|0},${a})`;
+const mix=(a,b,t)=>[lerp(a[0],b[0],t),lerp(a[1],b[1],t),lerp(a[2],b[2],t)];
+function fmt(s){ s=Math.max(0,s||0); return Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0'); }
+function fmtT(s){ s=Math.max(0,s||0); return fmt(s)+'.'+Math.floor((s%1)*10); }
+function hash(i,seed){ const x=Math.sin(i*127.1+seed*311.7)*43758.5453; return x-Math.floor(x); }
+function vnoise(x,seed){ const i=Math.floor(x), f=x-i; return lerp(hash(i,seed),hash(i+1,seed),smooth(f))*2-1; }
+function fbm(x,oct,rough,seed){ // fractional octave count -> continuous complexity
+  let a=1,f=1,s=0,n=0; const full=Math.floor(oct), frac=oct-full;
+  for(let o=0;o<=full;o++){ const w=o<full?1:frac; if(w<=0) break; s+=w*a*vnoise(x*f,seed+o*17.3); n+=w*a; a*=rough; f*=2.03; }
+  return n?s/n:0;
+}
+
+// ====================================================================== canvas + layout
+const cv=$('c'), g=cv.getContext('2d');
+let W=0,H=0,DPR=1,U=40,HORIZON=0,STAGE=0;
+const MED={cx:0,cy:0,R:60};
+const accum=document.createElement('canvas'); let ag=accum.getContext('2d');
+const basinCv=document.createElement('canvas'), bcx=basinCv.getContext('2d');
+const probe=document.createElement('canvas'); probe.width=probe.height=48; const pcx=probe.getContext('2d',{willReadFrequently:true});
+
+// ====================================================================== audio
+let ac=null, gainN, anFast, anSlow, anL, anR, buffer=null, src=null, playing=false, startedAt=0, offset=0, trackName='';
+let fFast, magF, prevF, diffF, tD, fSlow, magS, prevS, fL, fR, mL, mR;
+function ensureAC(){
+  if(ac) return;
+  ac=new (window.AudioContext||window.webkitAudioContext)();
+  gainN=ac.createGain();
+  anFast=ac.createAnalyser(); anFast.fftSize=2048; anFast.smoothingTimeConstant=0;      // timing: causality + vivarium
+  anSlow=ac.createAnalyser(); anSlow.fftSize=8192; anSlow.smoothingTimeConstant=0.35;  // pitch resolution: the commons
+  gainN.connect(anFast); anFast.connect(ac.destination); gainN.connect(anSlow);
+  const up=ac.createGain(); up.channelCount=2; up.channelCountMode='explicit'; up.channelInterpretation='speakers'; gainN.connect(up);
+  const sp=ac.createChannelSplitter(2); up.connect(sp);
+  anL=ac.createAnalyser(); anR=ac.createAnalyser(); anL.fftSize=anR.fftSize=2048; anL.smoothingTimeConstant=anR.smoothingTimeConstant=0.3;
+  sp.connect(anL,0); sp.connect(anR,1);
+  fFast=new Float32Array(1024); magF=new Float32Array(1024); prevF=new Float32Array(1024); diffF=new Float32Array(1024); tD=new Float32Array(2048);
+  fSlow=new Float32Array(4096); magS=new Float32Array(4096); prevS=new Float32Array(4096);
+  fL=new Float32Array(1024); fR=new Float32Array(1024); mL=new Float32Array(1024); mR=new Float32Array(1024);
+  const hz=ac.sampleRate/2048;
+  VOICES.forEach(v=>{ v.b0=clamp(Math.round(v.lo/hz),1,1022); v.b1=clamp(Math.round(v.hi/hz),v.b0+1,1023); });
+}
+function now(){ return playing? ac.currentTime-startedAt : offset; }
+function play(at){
+  if(!buffer) return; ensureAC(); if(ac.state==='suspended') ac.resume();
+  stopSrc(); src=ac.createBufferSource(); src.buffer=buffer; src.connect(gainN);
+  offset=clamp(at??offset,0,buffer.duration-0.01);
+  startedAt=ac.currentTime-offset; src.start(0,offset); playing=true;
+  const me=src; src.onended=()=>{ if(me===src&&playing&&now()>=buffer.duration-0.1){ playing=false; offset=0; $('play').textContent='Play'; onSongEnd(); } };
+  $('play').textContent='Pause';
+}
+function stopSrc(){ if(src){ try{src.onended=null; src.stop();}catch(e){} src.disconnect(); src=null; } }
+function pause(){ if(!playing) return; offset=now(); stopSrc(); playing=false; $('play').textContent='Play'; }
+function seek(t){ const was=playing; resetDetectors(); if(was) play(t); else offset=clamp(t,0,buffer?buffer.duration:0); }
+async function loadFile(f){
+  ensureAC(); trackName=f.name;
+  try{ const b=await ac.decodeAudioData(await f.arrayBuffer()); startSong(b); }
+  catch(e){ vlog.unshift('could not decode '+f.name); }
+}
+function startSong(b){ if(buffer) onSongEnd(); stopSrc(); playing=false; buffer=b; offset=0; newSong(); play(0); fadeIntro(); }
+
+// ---------------------------------------------------------------- demo (from Whose Fault Was the Chorus)
+async function makeDemo(){
+  const SR=44100, DUR=60, oc=new OfflineAudioContext(2,SR*DUR,SR);
+  const master=oc.createGain(); master.gain.value=0.55; master.connect(oc.destination);
+  const bpm=104, beat=60/bpm, bar=beat*4;
+  const pan=p=>{ const s=oc.createStereoPanner(); s.pan.value=p; s.connect(master); return s; };
+  const bassOut=pan(-0.55), chordOut=pan(0.05), melOut=pan(0.5), hatOut=pan(0.8), kickOut=pan(0), snOut=pan(-0.15);
+  const mtof=m=>440*Math.pow(2,(m-69)/12);
+  const noise=oc.createBuffer(1,SR,SR); { const d=noise.getChannelData(0); for(let i=0;i<d.length;i++) d[i]=Math.random()*2-1; }
+  const SIL0=33.2, SIL1=35.0; const silent=t=>t>=SIL0&&t<SIL1;
+  function tone(out,type,m,t,d,v,att=0.01,det=0){
+    if(silent(t)) return; const o=oc.createOscillator(), e=oc.createGain(); o.type=type; o.frequency.value=mtof(m); o.detune.value=det;
+    e.gain.setValueAtTime(0,t); e.gain.linearRampToValueAtTime(v,t+att); e.gain.setTargetAtTime(0,t+d*0.6,d*0.25);
+    o.connect(e); e.connect(out); o.start(t); o.stop(t+d+1);
+  }
+  function kick(t){ if(silent(t)) return; const o=oc.createOscillator(), e=oc.createGain(); o.frequency.setValueAtTime(140,t); o.frequency.exponentialRampToValueAtTime(42,t+0.12);
+    e.gain.setValueAtTime(0.95,t); e.gain.exponentialRampToValueAtTime(0.001,t+0.35); o.connect(e); e.connect(kickOut); o.start(t); o.stop(t+0.4); }
+  function nz(out,t,d,v,hp){ if(silent(t)) return; const s=oc.createBufferSource(); s.buffer=noise; const f=oc.createBiquadFilter(); f.type='highpass'; f.frequency.value=hp;
+    const e=oc.createGain(); e.gain.setValueAtTime(v,t); e.gain.exponentialRampToValueAtTime(0.001,t+d); s.connect(f); f.connect(e); e.connect(out); s.start(t,Math.random()*0.5); s.stop(t+d+0.05); }
+  const prog=[[57,60,64],[53,57,60],[48,52,55],[55,59,62]], roots=[33,29,36,31], motif=[0,3,7,5,3,0,-2,0];
+  let t=0, barIdx=0;
+  while(t<DUR-bar){
+    const sec=t<10?'intro': t<SIL0-bar? 'verse': t<SIL0? 'tension': t<SIL1? 'silence': t<52? 'chorus':'outro';
+    const ci=barIdx%4, ch=prog[ci];
+    if(sec==='tension'){
+      [56,57,58,63].forEach(m=>tone(chordOut,'sawtooth',m,t,bar*0.95,0.05,0.4,7));
+      tone(bassOut,'triangle',27,t,bar,0.35); tone(bassOut,'triangle',33,t+bar/2,bar/2,0.25);
+      for(let i=0;i<16;i++) nz(snOut,t+i*beat/4,0.08,0.08+i*0.02,1500);
+    } else if(sec!=='silence'){
+      const cvv=sec==='intro'?0.035: sec==='chorus'?0.06:0.045;
+      ch.forEach((m,k)=>tone(chordOut,sec==='chorus'?'sawtooth':'triangle',m+(sec==='chorus'?12:0),t,bar*0.95,cvv,0.08,k*4-4));
+      if(sec!=='intro'||t>5) for(let b=0;b<4;b++){ const off=sec==='verse'?(b%2?beat*0.03:0):0;
+        tone(bassOut,'triangle',roots[ci]+(b===3&&sec==='chorus'?12:0),t+b*beat+off+(sec==='verse'?0.035:0),beat*0.85,0.4,0.005); }
+      if(sec!=='intro'||barIdx>=2){ const vary=Math.floor(barIdx/4)%3;
+        for(let n=0;n<8;n++){ const m=ch[0]+12+motif[(n+vary*2)%8]+(vary===2&&n===7?2:0); const lag=sec==='verse'?0.045:0;
+          if(sec==='chorus'&&n%2===1) continue;
+          tone(melOut,'square',m,t+n*beat/2+lag,beat*(sec==='chorus'?0.9:0.45),sec==='chorus'?0.07:0.05,0.005); } }
+      if(sec!=='intro'){
+        for(let b=0;b<4;b++){ if(sec==='chorus'||b%2===0) kick(t+b*beat); if(b%2===1) nz(snOut,t+b*beat+(sec==='verse'?0.02:0),0.18,0.35,1200);
+          for(let h=0;h<2;h++) nz(hatOut,t+b*beat+h*beat/2+(sec==='verse'?-0.015:0),0.04,0.18,7000); }
+        if(sec==='chorus') nz(hatOut,t,0.7,0.25,5000);
+      } else nz(hatOut,t+bar/2,0.05,0.08,8000);
+    }
+    t+=bar; barIdx++; if(t>=SIL0&&t<SIL1) t=SIL1;
+  }
+  [45,57,60,64,69].forEach(m=>tone(chordOut,'triangle',m,t,4,0.06,0.02)); kick(t); nz(hatOut,t,1.5,0.2,5000);
+  return oc.startRendering();
+}
+
+// ====================================================================== voices (Whose Fault, extended)
+// Low/Body/Edge/Air are the original four. New-point and Right-there are borrowed from
+// Interstice Commons lives (Storyteller = melodic peak, Mason = bass groove) so that rigs
+// needing more than four points still get independent, meaningful voices.
+const VOICES=[
+  {key:'low',        name:'Low',         lo:20,   hi:200,   col:[255,120,70],  kind:'band'},
+  {key:'body',       name:'Body',        lo:200,  hi:1500,  col:[240,200,90],  kind:'band'},
+  {key:'edge',       name:'Edge',        lo:1500, hi:6000,  col:[110,220,200], kind:'band'},
+  {key:'air',        name:'Air',         lo:6000, hi:20000, col:[150,150,255], kind:'band'},
+  {key:'newpoint',   name:'New-point',   lo:300,  hi:2000,  col:[255,130,190], kind:'melody', from:'Storyteller'},
+  {key:'rightthere', name:'Right-there', lo:90,   hi:250,   col:[190,120,255], kind:'band',   from:'Mason'},
+];
+const VI={};
+VOICES.forEach((v,i)=>{ VI[v.key]=i; Object.assign(v,{i,e:0,env:0,envSlow:0,fluxAvg:0,lastOnset:-9,pan:0,norm:0,max:1e-5,midi:60,stable:60,cand:null,candN:0,candT:0,b0:1,b1:2}); });
+const NV=VOICES.length;
+
+const F={rms:0,db:-100,flux:0,gAvg:0,fluxN:0,cent:0,flat:0,pan:0,vb:[0,0,0,0],bflux:[0,0,0,0],lastOnset:-9,onsetRms:1e-6,decay:0.5,lastFlux:0,refr:0,thr:0};
+let fluxHist=[];
+function median(a){ const s=a.slice().sort((x,y)=>x-y), n=s.length; return n?(n%2?s[(n-1)/2]:(s[n/2-1]+s[n/2])/2):0; }
+
+function analyseFast(t,dt){
+  anFast.getFloatFrequencyData(fFast); anFast.getFloatTimeDomainData(tD); anL.getFloatFrequencyData(fL); anR.getFloatFrequencyData(fR);
+  const N=1024, hz=ac.sampleRate/2048;
+  let ss=0; for(let i=0;i<2048;i++) ss+=tD[i]*tD[i]; F.rms=Math.sqrt(ss/2048); F.db=20*Math.log10(F.rms+1e-9);
+  let flux=0,fnum=0,num=0,den=0,logS=0,linS=0,cnt=0,eL=0,eR=0; const vb=[0,0,0,0], vbf=[0,0,0,0];
+  for(let i=1;i<N;i++){
+    const m=fFast[i]>-160?Math.pow(10,fFast[i]/20):0; magF[i]=m; const d=m-prevF[i]; const pos=d>0?d:0; diffF[i]=pos;
+    mL[i]=fL[i]>-160?Math.pow(10,fL[i]/20):0; mR[i]=fR[i]>-160?Math.pow(10,fR[i]/20):0; eL+=mL[i]*mL[i]; eR+=mR[i]*mR[i];
+    const f=i*hz; if(f<20||f>16000) continue;
+    flux+=pos; fnum+=f*pos; num+=f*m; den+=m; logS+=Math.log(m+1e-12); linS+=m; cnt++;
+    const b=f<120?0:f<400?1:f<3000?2:3; vb[b]+=m*m; vbf[b]+=pos;
+  }
+  prevF.set(magF);
+  F.flux=flux; F.fcent=flux>0?fnum/flux:0; F.cent=den>0?num/den:0; F.flat=cnt&&linS>0?Math.exp(logS/cnt)/(linS/cnt):0;
+  F.vb=vb.map(Math.sqrt); F.bflux=vbf; F.pan=(eR-eL)/(eR+eL+1e-12);
+  F.fluxN=clamp(flux/(F.gAvg+1e-6)-1,0,3); F.fluxPeak=Math.max(F.fluxN,(F.fluxPeak||0)*Math.pow(0.02,dt));
+  if(flux>F.gAvg*1.8&&t-F.lastOnset>0.1){ F.lastOnset=t; F.onsetRms=F.rms+1e-6; }
+  F.gAvg+=(flux-F.gAvg)*0.1;
+  const since=t-F.lastOnset; if(since>0.12&&since<0.6) F.decay=lerp(F.decay,clamp(F.rms/F.onsetRms,0,1.2),0.15);
+  // vivarium onset: median + MAD adaptive threshold
+  fluxHist.push(flux); if(fluxHist.length>60) fluxHist.shift();
+  const med=median(fluxHist), mad=median(fluxHist.map(v=>Math.abs(v-med))); F.thr=med+1.5*mad+1e-4;
+  const vivOn=fluxHist.length>8&&flux>F.thr&&flux>F.lastFlux&&F.refr<=0&&F.db>-50;
+  F.lastFlux=flux; F.refr=Math.max(0,F.refr-dt); if(vivOn) F.refr=0.06;
+  // voices
+  const onsets=[];
+  for(const v of VOICES){
+    let e2=0,fl=0,l=0,r=0,pk=0,pb=v.b0;
+    for(let i=v.b0;i<=v.b1;i++){ const m=magF[i]; e2+=m*m; fl+=diffF[i]; l+=mL[i]; r+=mR[i]; if(m>pk){pk=m;pb=i;} }
+    const e=Math.sqrt(e2); v.e=e;
+    v.env+=(e-v.env)*(e>v.env?0.5:0.08); v.envSlow+=(e-v.envSlow)*0.01;
+    v.pan+=(((r-l)/(l+r+1e-9))-v.pan)*0.1;
+    v.max=Math.max(e,v.max*0.9993,1e-5);
+    const target=F.rms<0.002?0:Math.pow(clamp(e/v.max,0,1),0.8);
+    v.norm+=(target-v.norm)*(target>v.norm?0.35:0.06);
+    const thr=v.fluxAvg*1.7+0.002*(v.key==='air'?0.3:1);
+    let on=fl>thr&&t-v.lastOnset>0.09&&e>v.envSlow*0.6, onT=t;
+    if(v.kind==='melody'){
+      // the Storyteller-voice claims a moment when the line moves, not just when it gets louder
+      on=false;
+      if(pk>1e-4&&pb>v.b0&&pb<v.b1){
+        const a=magF[pb-1], b=magF[pb], c=magF[pb+1], p=0.5*(a-c)/((a-2*b+c)||1);
+        const midi=69+12*Math.log2(Math.max(20,(pb+p)*hz)/440); v.midi+=(midi-v.midi)*0.5;
+        const rm=Math.round(midi);
+        if(Math.abs(midi-v.stable)>=0.8){
+          if(v.cand===rm) v.candN++; else { v.cand=rm; v.candN=1; v.candT=t; }
+          if(v.candN>=2&&e>v.envSlow*0.7&&v.candT-v.lastOnset>0.09){ on=true; onT=v.candT; v.stable=midi; v.cand=null; }
+        } else v.cand=null;
+        if(!on&&fl>thr*1.4&&t-v.lastOnset>0.09&&e>v.envSlow*0.8) on=true; // re-struck same note
+      }
+    }
+    v.fluxAvg+=(fl-v.fluxAvg)*0.12;
+    if(on){ v.lastOnset=onT; onsets.push({v:v.i,t:onT}); }
+  }
+  return {onsets,vivOn};
+}
+
+// ====================================================================== the commons (Interstice, in local circle coordinates)
+const LIVES=[
+  {name:'Tide',lo:30,hi:90,hue:210,kind:'band'},{name:'Mason',lo:90,hi:250,hue:28,kind:'band'},
+  {name:'Walker',lo:250,hi:800,hue:95,kind:'band'},{name:'Breath',lo:2000,hi:8000,hue:180,kind:'breath'},
+  {name:'Flicker',lo:5000,hi:16000,hue:300,kind:'flux'},{name:'Storyteller',lo:300,hi:2000,hue:45,kind:'peak'},
+  {name:'Archivist',lo:1200,hi:4000,hue:260,kind:'decay'}];
+const lives=LIVES.map((L,i)=>{ const a=-Math.PI/2+i/7*Math.PI*2; return {...L,i,x:Math.cos(a)*0.72,y:Math.sin(a)*0.72,vx:0,vy:0,energy:0,raw:0,max:1e-5,midi:60,pitchOk:false,pan:0}; });
+const PL=[0.00,1.00,0.72,0.42,0.36,0.10,0.92,0.06,0.40,0.33,0.58,0.95];
+const bridges=[]; for(let a=0;a<7;a++) for(let b=a+1;b<7;b++) bridges.push({a,b,tension:0.3,thick:0,snapped:true});
+function analyseSlow(dt){
+  anSlow.getFloatFrequencyData(fSlow); const N=4096, hz=ac.sampleRate/8192, lb=ac.sampleRate/2048, ema1=1-Math.exp(-dt/1.0);
+  for(let i=0;i<N;i++) magS[i]=fSlow[i]>-160?Math.pow(10,fSlow[i]/20):0;
+  for(const l of lives){
+    const i0=clamp(Math.round(l.lo/hz),1,N-1), i1=clamp(Math.round(Math.min(l.hi,ac.sampleRate/2-100)/hz),i0,N-1);
+    let sum=0,pm=0,pb=i0,bf=0;
+    for(let i=i0;i<=i1;i++){ const m=magS[i]; sum+=m; if(m>pm){pm=m;pb=i;} const d=m-prevS[i]; if(d>0) bf+=d; }
+    const mean=sum/(i1-i0+1); let raw;
+    switch(l.kind){ case 'breath': raw=lerp(l.raw,mean,ema1); break; case 'flux': raw=bf/(i1-i0+1)*6; break;
+      case 'peak': raw=pm*0.25; break; case 'decay': raw=mean*(0.3+F.decay); break; default: raw=mean; }
+    l.raw=raw; l.max=Math.max(raw,l.max*0.9993,1e-5);
+    l.energy=lerp(l.energy,Math.pow(clamp(raw/l.max,0,1),0.8)*clamp(raw/1e-4,0,1),0.25);
+    if(pm>1e-4){ l.midi=lerp(l.midi,69+12*Math.log2(pb*hz/440),0.3); l.pitchOk=true; }
+    const j0=clamp(Math.round(l.lo/lb),1,1023), j1=clamp(Math.round(l.hi/lb),j0,1023); let el=0,er=0;
+    for(let j=j0;j<=j1;j++){ el+=mL[j]; er+=mR[j]; }
+    l.pan=lerp(l.pan,clamp((er-el)/(er+el+1e-9)*2.5,-1,1),0.05);
+  }
+  prevS.set(magS);
+}
+function sagOf(br,A,B){ return Math.hypot(B.x-A.x,B.y-A.y)*0.18*(1-br.thick)*(1-0.5*br.tension); }
+function stepCommons(dt){
+  const k60=dt*60;
+  for(const br of bridges){
+    const A=lives[br.a], B=lives[br.b];
+    if(A.pitchOk&&B.pitchOk){ const iv=((Math.round(Math.abs(A.midi-B.midi))%12)+12)%12; br.tension=lerp(br.tension,PL[iv],0.06); }
+    br.thick=lerp(br.thick,Math.min(A.energy,B.energy),0.2);
+    br.snapped=br.thick<0.05;
+    if(!br.snapped){
+      const dx=B.x-A.x, dy=B.y-A.y, d=Math.hypot(dx,dy)+1e-4, rest=0.3+0.85*br.tension, f=(d-rest)*0.012*(0.3+br.thick*2.2)*k60;
+      A.vx+=dx/d*f; A.vy+=dy/d*f; B.vx-=dx/d*f; B.vy-=dy/d*f;
+      const jit=br.tension*F.fluxN*br.thick*0.01;
+      if(jit>1e-4){ A.vx+=(Math.random()-0.5)*jit; A.vy+=(Math.random()-0.5)*jit; B.vx+=(Math.random()-0.5)*jit; B.vy+=(Math.random()-0.5)*jit; }
+    }
+  }
+  const grav=0.15+lives[0].energy*1.5; // the Tide holds the commons together
+  lives.forEach((l,i)=>{
+    const d=Math.hypot(l.x,l.y)+1e-4;
+    if(d>0.42) { const f=grav*0.004*(d-0.42)*k60; l.vx-=l.x/d*f; l.vy-=l.y/d*f; } else { const f=(0.42-d)*0.02*k60; l.vx+=l.x/d*f; l.vy+=l.y/d*f; }
+    for(let j=i+1;j<7;j++){ const o=lives[j], ex=o.x-l.x, ey=o.y-l.y, e2=ex*ex+ey*ey, e=Math.sqrt(e2)+1e-4, f=0.00035/(e2+0.01)*k60;
+      l.vx-=ex/e*f; l.vy-=ey/e*f; o.vx+=ex/e*f; o.vy+=ey/e*f; }
+    l.vx+=(l.pan*0.45-l.x)*0.003*(0.3+l.energy)*k60;
+    if(d>0.9){ l.vx-=l.x/d*(d-0.9)*0.1; l.vy-=l.y/d*(d-0.9)*0.1; }
+    const damp=Math.pow(0.9,k60); l.vx*=damp; l.vy*=damp;
+    const sp=Math.hypot(l.vx,l.vy); if(sp>0.04){ l.vx*=0.04/sp; l.vy*=0.04/sp; }
+    l.x+=l.vx*k60; l.y+=l.vy*k60;
+  });
+}
+function bridgeColor(t,a){ return `hsla(${lerp(46,2,clamp(t,0,1))},${lerp(70,88,t)}%,${lerp(64,52,t)}%,${a})`; }
+
+// ====================================================================== exposure: what the circle renders becomes the landscape
+// Each window, bridge lines are sampled SAMPLES times into the accumulator and left there.
+// So every line drawn in that window stays visible until the window closes. When the window
+// is full (max lines = 21 bridges x SAMPLES), the circle is screencapped, measured from
+// pixels only, filed into the overview strip, and cleared.
+const CAP_MODES=[{label:'1 s',period:1},{label:'2 s',period:2},{label:'4 s',period:4},{label:'equal ink',period:0}];
+const SAMPLES=12, MAXLINES=21*SAMPLES;
+let capMode=0, expo=0, sampleClock=0, linesDrawn=0, capFlash=0;
+const captures=[], segments=[];
+const DEFAULT_SEG={c:0.12,cov:0.08,warm:0.2,edge:0};
+function sampleBridges(){
+  const A=accum.width, s=A*0.46, lw=A/240;
+  ag.lineCap='round';
+  for(const br of bridges){
+    if(br.snapped) continue;
+    const P=lives[br.a], Q=lives[br.b], sag=sagOf(br,P,Q);
+    const x0=A/2+P.x*s, y0=A/2+P.y*s, x1=A/2+Q.x*s, y1=A/2+Q.y*s;
+    ag.strokeStyle=bridgeColor(br.tension,0.22+0.4*br.thick); ag.lineWidth=(0.5+br.thick*2.5)*lw;
+    ag.beginPath(); ag.moveTo(x0,y0); ag.quadraticCurveTo((x0+x1)/2,(y0+y1)/2+sag*s,x1,y1); ag.stroke();
+    linesDrawn++;
+  }
+}
+function exposure(dt){
+  const m=CAP_MODES[capMode], interval=m.period? m.period/SAMPLES : 1/SAMPLES;
+  expo+=dt; sampleClock+=dt;
+  while(sampleClock>=interval){ sampleClock-=interval; sampleBridges(); }
+  if(m.period? expo>=m.period : (linesDrawn>=MAXLINES||expo>=8)) capture();
+}
+function measureCircle(){
+  // pixels only: coverage (ink), edge density (line intricacy), warmth (gold->red = consonant->rough)
+  pcx.clearRect(0,0,48,48); pcx.drawImage(accum,0,0,48,48);
+  const d=pcx.getImageData(0,0,48,48).data; const v=new Float32Array(48*48);
+  let inC=0,ink=0,rS=0,gS=0;
+  for(let y=0;y<48;y++) for(let x=0;x<48;x++){
+    const i=(y*48+x)*4, a=d[i+3]/255; v[y*48+x]=a*(d[i]+d[i+1]+d[i+2])/765;
+    if(Math.hypot(x-23.5,y-23.5)<=23){ inC++; if(a>0.06){ ink++; rS+=d[i]*a; gS+=d[i+1]*a; } }
+  }
+  let edge=0,en=0;
+  for(let y=0;y<47;y++) for(let x=0;x<47;x++){ const k=y*48+x; edge+=Math.abs(v[k]-v[k+1])+Math.abs(v[k]-v[k+48]); en++; }
+  edge/=en; const cov=ink/Math.max(1,inC);
+  const warm=rS>0?clamp((0.85-gS/rS)/0.6,0,1):0;
+  const cRaw=clamp(0.45*Math.sqrt(cov)*1.3+0.55*clamp(edge*7,0,1),0,1);
+  // blend absolute complexity with its position in this song's recent range, so a steady
+  // song still shows its contour instead of one flat 0.45 plateau
+  const hist=captures.slice(-30).map(c=>c.cRaw); hist.push(cRaw);
+  const lo=Math.min(...hist), hi=Math.max(...hist), rel=(cRaw-lo)/(hi-lo+0.05);
+  const covs=captures.slice(-30).map(c=>c.covRaw); covs.push(cov);
+  const clo=Math.min(...covs), chi=Math.max(...covs);
+  return {c:clamp(0.35*cRaw+0.65*rel,0,1),cRaw,cov:clamp(0.4*cov+0.6*(cov-clo)/(chi-clo+0.03),0,1),covRaw:cov,warm,edge};
+}
+function capture(){
+  const m=measureCircle();
+  const th=document.createElement('canvas'); th.width=th.height=72; th.getContext('2d').drawImage(accum,0,0,72,72);
+  captures.push({thumb:th,...m,lines:linesDrawn,dur:expo,t:now()}); if(captures.length>400) captures.shift();
+  segments.push(m); if(segments.length>400) segments.shift();
+  ag.clearRect(0,0,accum.width,accum.height); linesDrawn=0; expo=0; sampleClock=0; capFlash=1;
+}
+
+// ====================================================================== causality (Whose Fault, generalised to N voices)
+const WINDOW=0.06, GRUDGE_KEY='faultLandscape.grudges.v1';
+let pend=[], caused=new Array(NV).fill(0), bias=new Array(NV).fill(0), grudgeInfo='';
+const eff=(v,by)=>by[v]-bias[v]/1000;
+function loadGrudges(){
+  bias=new Array(NV).fill(0); let old=null;
+  try{ old=JSON.parse(localStorage.getItem(GRUDGE_KEY)||'null'); }catch(e){}
+  if(old&&old.caused&&old.caused.length===NV){ const tot=old.caused.reduce((a,b)=>a+b,0)||1; for(let v=0;v<NV;v++) bias[v]=clamp((old.caused[v]/tot-1/NV)*40,-10,10); }
+  grudgeInfo=old? 'grudges (ms precedence): '+VOICES.map((v,i)=>v.name+' '+(bias[i]>=0?'+':'')+bias[i].toFixed(1)).join(' · ') : 'no grudges yet';
+}
+function resetDetectors(){ pend=[]; vpend=[]; VOICES.forEach(v=>{ v.lastOnset=-9; v.cand=null; }); if(prevF) prevF.fill(0); fluxHist=[]; }
+function resolvePending(t,tn){
+  pend.sort((a,b)=>a.t-b.t);
+  while(pend.length&&t-pend[0].t>WINDOW){
+    const first=pend[0].t, by={};
+    pend=pend.filter(o=>{ if(o.t-first<=WINDOW){ if(!(o.v in by)||o.t<by[o.v]) by[o.v]=o.t; return false; } return true; });
+    const members=Object.keys(by).map(Number); if(!members.length) continue;
+    members.sort((a,b)=>eff(a,by)-eff(b,by)); caused[members[0]]++;
+    const ev={t:first,by,members};
+    rigs.forEach(r=>r.onEvent(ev,tn));
+  }
+  if(pend.length&&t<pend[0].t-1) pend=[]; // seek backwards
+}
+
+// ====================================================================== rigs: verlet bodies driven by voices
+const GRAV=26; // U per s^2  (U ~ 0.38 m)
+const vo=d=>typeof d.voice==='function'?d.voice():d.voice;
+class Rig{
+  constructor(o){ Object.assign(this,{p:{},sticks:[],drives:[],kicks:[],knees:[],flash:0,shiver:0,offX:0,lunge:0,stepS:null,plant:{L:0,R:0},ftgt:{L:[0,0],R:[0,0]},caused:{},last:null,slash:0,ph:{L:0,R:1.5,hip:0},sharedN:0,lastFoot:'L'},o); }
+  get R(){ return this.baseX*W+this.offX; }
+  add(n,x,y,m=1,gs=1){ const R=this.R, gy=groundY(R), p={n,x:R+x*this.f*U,y:gy+y*U,m,inv:1/m,gs}; p.px=p.x; p.py=p.y; this.p[n]=p; }
+  stick(a,b,len,k=1){ this.sticks.push({a:this.p[a],b:this.p[b],len,k}); }
+  plantFeet(){ this.plant.L=this.p[this.feet.L].x; this.plant.R=this.p[this.feet.R].x; }
+  voices(){ const s=new Set(); this.drives.forEach(d=>{ const v=vo(d); if(v>=0) s.add(v); }); s.add(this.feet.voice); return [...s].sort((a,b)=>a-b); }
+  jointOf(v){ if(v===this.feet.voice) return 'feet'; const d=this.drives.find(d=>vo(d)===v); return d?d.label:'?'; }
+  reset(){ this.caused={}; this.last=null; this.sharedN=0; this.kicks=[]; }
+  respawn(){ const R=this.R, gy=groundY(R), dx=R-this.feet.stance*U/2-this.p[this.feet.L].x, dy=gy-this.p[this.feet.L].y;
+    for(const k in this.p){ const p=this.p[k]; p.x+=dx; p.y+=dy; p.px=p.x; p.py=p.y; } this.plantFeet(); }
+  step(h,tn){
+    const g1=GRAV*U*h*h;
+    for(const k in this.p){ const p=this.p[k], vx=(p.x-p.px)*this.damp, vy=(p.y-p.py)*this.damp; p.px=p.x; p.py=p.y; p.x+=vx; p.y+=vy+g1*p.gs; }
+    if(this.scarf) for(const n of this.scarf){ const p=this.p[n]; p.x+=(-this.f*0.0004+F.pan*0.0008+(Math.random()-0.5)*0.003*(1+F.fluxN))*U; } // verlet: a push is a velocity, keep it small
+    const R=this.R, gy=groundY(R), T=this.targets(R,gy,tn);
+    for(const d of this.drives){ const p=this.p[d.pt], tg=T[d.pt]; if(!tg) continue; const v=vo(d), s=v>=0?lerp(d.sMin,d.sMax,VOICES[v].norm):d.sMin;
+      p.x+=(tg[0]-p.x)*s; p.y+=(tg[1]-p.y)*s; }
+    this.stepFeet(tn);
+    for(let i=this.kicks.length-1;i>=0;i--){ const k=this.kicks[i]; if(tn<k.at) continue; this.kicks.splice(i,1);
+      if(k.fn) k.fn(); else { const p=this.p[k.pt]; p.px-=k.dx*U; p.py-=k.dy*U; } }
+    for(const n of this.knees) this.p[n].x+=this.f*0.012*U;
+    for(let it=0;it<10;it++){
+      for(const s of this.sticks){ const a=s.a,b=s.b, dx=b.x-a.x, dy=b.y-a.y, d=Math.hypot(dx,dy)||1e-6, diff=(d-s.len*U)/d*s.k, wa=a.inv/(a.inv+b.inv), wb=1-wa;
+        a.x+=dx*diff*wa; a.y+=dy*diff*wa; b.x-=dx*diff*wb; b.y-=dy*diff*wb; }
+      for(const k in this.p){ const p=this.p[k], gyy=groundY(p.x); if(p.y>gyy) p.y=gyy; }
+    }
+    for(const k in this.p){ const p=this.p[k]; if(p.y>=groundY(p.x)-0.5) p.px=p.x-(p.x-p.px)*0.55; p.x=clamp(p.x,4,W-4); }
+  }
+  stepFeet(tn){
+    const ft=this.feet, half=ft.stance*U/2, R=this.R, ideal={L:R-half,R:R+half};
+    if(this.stepS){ const s=this.stepS, k=clamp((tn-s.t0)/s.dur,0,1), x=lerp(s.from,s.to,smooth(k));
+      this.ftgt[s.foot]=[x,groundY(x)-Math.sin(Math.PI*k)*s.lift]; if(k>=1){ this.plant[s.foot]=s.to; this.stepS=null; } }
+    else for(const f of ['L','R']) if(Math.abs(this.plant[f]-ideal[f])>0.8*U){ this.startStep(f,ideal[f],0.3*U,tn); break; } // balance step
+    for(const f of ['L','R']){ if(this.stepS&&this.stepS.foot===f) continue; const x=this.plant[f]; this.ftgt[f]=[x,groundY(x)]; }
+    for(const f of ['L','R']){ const p=this.p[ft[f]], tg=this.ftgt[f]; p.x+=(tg[0]-p.x)*ft.s; p.y+=(tg[1]-p.y)*ft.s; }
+  }
+  triggerStep(tn){
+    if(this.stepS) return;
+    const half=this.feet.stance*U/2, R=this.R, ideal={L:R-half,R:R+half};
+    const dl=Math.abs(this.plant.L-ideal.L), dr=Math.abs(this.plant.R-ideal.R);
+    let foot=dl>dr?'L':'R'; if(Math.abs(dl-dr)<0.1*U) foot=this.lastFoot==='L'?'R':'L'; this.lastFoot=foot;
+    this.startStep(foot,ideal[foot]+(Math.random()-0.5)*this.feet.wander*U,(0.25+0.6*VOICES[this.feet.voice].norm)*U,tn);
+  }
+  startStep(foot,to,lift,tn){ this.stepS={foot,from:this.plant[foot],to,t0:tn,dur:this.feet.dur,lift}; }
+  onEvent(ev,tn){
+    const vs=this.voices(), m=ev.members.filter(v=>vs.includes(v)); if(!m.length) return;
+    m.sort((a,b)=>eff(a,ev.by)-eff(b,ev.by));
+    const cause=m[0], ts=m.map(v=>ev.by[v]), spread=(Math.max(...ts)-Math.min(...ts))*1000;
+    const shared=m.length===vs.length&&spread<=34;
+    const contested=m.length>1&&Math.abs(eff(m[1],ev.by)-eff(cause,ev.by))*1000<12;
+    this.caused[cause]=(this.caused[cause]||0)+1;
+    const dms=m.map(v=>(ev.by[v]-ev.by[cause])*1000);
+    // the cause moves now; responders move later, in proportion to how late they were
+    m.forEach((v,i)=>this.act(v,tn+(i===0?0:0.06+dms[i]*0.003),i===0));
+    if(shared){ this.flash=1; this.sharedN++; this.onShared(tn); } else if(contested) this.shiver=1;
+    this.last={t:ev.t,cause,m,dms,shared,contested};
+  }
+  act(v,at,isCause){
+    const amp=isCause?1.3:1;
+    for(const d of this.drives){ if(vo(d)!==v||!d.kick) continue;
+      let dx=d.kick[0]*(d.screen?1:this.f), dy=d.kick[1];
+      if(d.pt==='hips') dx=(Math.sin(this.ph.hip)>=0?-1:1)*Math.abs(dx);
+      this.kicks.push({pt:d.pt,at,dx:dx*amp,dy:dy*amp}); }
+    if(v===this.feet.voice) this.kicks.push({at,fn:()=>this.triggerStep(at)});
+    this.kicks.push({at,fn:()=>this.onVoice(v)});
+  }
+  jump(h){ for(const k in this.p) this.p[k].py+=h*U; }
+  update(dt){
+    this.flash*=Math.pow(0.02,dt); this.shiver=Math.max(0,this.shiver-dt*3);
+    this.slash=Math.max(0,this.slash-dt*3); this.lunge=Math.max(0,this.lunge-dt*1.4);
+    const low=VOICES[VI.low]; this.offX+=((low.pan*W*0.05+this.lunge*this.f*0.9*U)-this.offX)*Math.min(1,dt*1.5);
+    this.ph.L+=dt*(0.6+2*VOICES[VI.body].norm); this.ph.R+=dt*(0.6+2*VOICES[VI.newpoint].norm); this.ph.hip+=dt*1.2*VOICES[VI.rightthere].norm;
+  }
+  drawBones(col,sc){
+    const P=this.p, j=this.shiver*2;
+    const jx=()=>(Math.random()-0.5)*j;
+    g.lineCap='round'; g.lineJoin='round'; g.strokeStyle=col;
+    for(const [a,b,w] of this.bones){ g.lineWidth=w*sc; g.beginPath(); g.moveTo(P[a].x+jx(),P[a].y+jx()); g.lineTo(P[b].x+jx(),P[b].y+jx()); g.stroke(); }
+    g.fillStyle=col; g.beginPath(); g.arc(P.head.x,P.head.y,this.headR*U,0,7); g.fill();
+  }
+  drawBlade(hand,tip,v,w,sc){
+    const P=this.p, a=P[hand], b=P[tip], n=VOICES[v].norm, c=mix([200,205,215],VOICES[v].col,n*0.7);
+    g.save(); g.shadowColor=rgba(VOICES[v].col,0.9); g.shadowBlur=6+n*16;
+    g.strokeStyle=rgba(c,0.95); g.lineWidth=w*sc; g.beginPath(); g.moveTo(a.x,a.y); g.lineTo(b.x,b.y); g.stroke(); g.restore();
+    const dx=b.x-a.x, dy=b.y-a.y, d=Math.hypot(dx,dy)||1, nx=-dy/d, ny=dx/d, gw=(w*2.4)*sc;
+    g.strokeStyle='rgba(120,100,80,.95)'; g.lineWidth=2*sc; g.beginPath(); g.moveTo(a.x+dx/d*3*sc+nx*gw,a.y+dy/d*3*sc+ny*gw); g.lineTo(a.x+dx/d*3*sc-nx*gw,a.y+dy/d*3*sc-ny*gw); g.stroke();
+  }
+  drawJoints(sc){
+    const mark=(p,v,label)=>{ const n=VOICES[v].norm, c=VOICES[v].col;
+      const gr=g.createRadialGradient(p.x,p.y,0,p.x,p.y,(8+n*20)*sc); gr.addColorStop(0,rgba(c,0.25+0.4*n)); gr.addColorStop(1,rgba(c,0));
+      g.fillStyle=gr; g.beginPath(); g.arc(p.x,p.y,(8+n*20)*sc,0,7); g.fill();
+      g.fillStyle=rgba(c,0.95); g.beginPath(); g.arc(p.x,p.y,(2+n*4)*sc,0,7); g.fill();
+      if(showLabels&&label){ g.font='10px system-ui'; g.textAlign='left'; g.fillStyle=rgba(c,0.9); g.fillText(label,p.x+8*sc,p.y-6*sc); } };
+    for(const d of this.drives){ const v=vo(d); if(v<0) continue; mark(this.p[d.pt],v,`${VOICES[v].name} · ${d.label}`); }
+    mark(this.p[this.feet.L],this.feet.voice,`${VOICES[this.feet.voice].name} · feet`); mark(this.p[this.feet.R],this.feet.voice,'');
+  }
+  drawShadow(){ const R=this.R, gy=groundY(R); g.fillStyle='rgba(0,0,0,.35)'; g.beginPath(); g.ellipse(R,gy+2,1.4*U,0.22*U,0,0,7); g.fill(); }
+}
+
+// ---------------------------------------------------------------- fighter: 4 points (Air head, Edge chest, Body weapon tip, Low feet)
+function makeFighter(){
+  const r=new Rig({name:'Fighter',baseX:0.30,f:1,damp:0.93,headR:0.42,
+    feet:{voice:VI.low,L:'footL',R:'footR',stance:0.85,s:0.35,dur:0.2,wander:0.5}});
+  r.add('head',0.1,-4.6); r.add('chest',0.15,-3.7); r.add('pelvis',0,-2.3);
+  r.add('kneeL',-0.05,-1.15); r.add('footL',-0.42,0); r.add('kneeR',0.5,-1.15); r.add('footR',0.42,0);
+  r.add('elbow',0.55,-3.0); r.add('hand',0.9,-2.7); r.add('tip',1.6,-4.4,0.6);
+  r.add('offElbow',-0.3,-3.0); r.add('offHand',-0.1,-2.6);
+  r.stick('head','chest',0.9); r.stick('chest','pelvis',1.4); r.stick('pelvis','kneeL',1.15); r.stick('kneeL','footL',1.15);
+  r.stick('pelvis','kneeR',1.15); r.stick('kneeR','footR',1.15); r.stick('chest','elbow',0.8); r.stick('elbow','hand',0.8);
+  r.stick('hand','tip',1.9); r.stick('chest','offElbow',0.8); r.stick('offElbow','offHand',0.75); r.stick('head','pelvis',2.3,0.5);
+  r.knees=['kneeL','kneeR'];
+  r.drives=[
+    {pt:'pelvis',voice:-1,sMin:0.22,sMax:0.22,label:'anchor'},
+    {pt:'chest',voice:VI.edge,sMin:0.14,sMax:0.38,kick:[0.12,0.02],label:'chest'},
+    {pt:'head',voice:VI.air,sMin:0.12,sMax:0.34,kick:[-0.06,-0.1],label:'head'},
+    {pt:'tip',voice:VI.body,sMin:0.08,sMax:0.42,kick:[0.22,0.18],label:'weapon tip'}];
+  r.bones=[['chest','pelvis',8],['head','chest',4],['pelvis','kneeL',6],['kneeL','footL',5],['pelvis','kneeR',6],['kneeR','footR',5],
+    ['chest','offElbow',4.5],['offElbow','offHand',4],['chest','elbow',4.5],['elbow','hand',4]];
+  r.targets=function(R,gy,t){
+    const f=this.f, low=VOICES[VI.low].norm, body=VOICES[VI.body].norm, edge=VOICES[VI.edge].norm, air=VOICES[VI.air].norm;
+    const pelvis=[R,gy-2.25*U+low*0.45*U];
+    const chest=[R+f*(0.15+edge*0.65+this.lunge*0.5)*U, gy-3.7*U+edge*0.25*U+low*0.3*U];
+    const head=[chest[0]-f*(0.05+air*0.3)*U+Math.sin(t*2.1)*0.04*U, gy-4.6*U-air*0.3*U+low*0.3*U];
+    const a=lerp(-1.15,0.35,Math.pow(body,1.3))+this.slash*1.4; // guard high -> cut down through the arc
+    return {pelvis,chest,head,tip:[chest[0]+f*Math.cos(a)*3.0*U, chest[1]+Math.sin(a)*3.0*U]};
+  };
+  r.onVoice=function(v){ if(v===VI.body) this.slash=Math.max(this.slash,1); };
+  r.onShared=function(){ this.slash=1.6; if(F.fluxPeak>1.5){ this.lunge=1; this.jump(0.08); } }; // only strong downbeats launch the body
+  r.draw=function(){
+    const sc=U/50, col=rgba(mix([226,212,188],[255,255,255],this.flash),0.95);
+    this.drawShadow(); this.drawBones(col,sc); this.drawBlade('hand','tip',VI.body,3,sc); this.drawJoints(sc);
+  };
+  r.plantFeet(); return r;
+}
+
+// ---------------------------------------------------------------- dancer: floppy dual-dagger, 5 points (+Right-there hips = 6)
+function makeDancer(){
+  const r=new Rig({name:'Dancer',baseX:0.70,f:-1,damp:0.985,headR:0.36,six:false,
+    feet:{voice:VI.low,L:'footL',R:'footR',stance:0.55,s:0.22,dur:0.26,wander:0.7}});
+  r.add('head',0,-4.45); r.add('chest',0,-3.6); r.add('hips',0,-2.25);
+  r.add('kneeL',0.15,-1.1); r.add('footL',0.28,0); r.add('kneeR',-0.15,-1.1); r.add('footR',-0.28,0);
+  r.add('elbowL',0.6,-3.1); r.add('handL',0.75,-2.4); r.add('tipL',0.8,-1.75,0.5);
+  r.add('elbowR',-0.6,-3.1); r.add('handR',-0.75,-2.4); r.add('tipR',-0.8,-1.75,0.5);
+  r.stick('head','chest',0.85); r.stick('chest','hips',1.35); r.stick('hips','kneeL',1.1); r.stick('kneeL','footL',1.1);
+  r.stick('hips','kneeR',1.1); r.stick('kneeR','footR',1.1);
+  r.stick('chest','elbowL',0.75); r.stick('elbowL','handL',0.75); r.stick('handL','tipL',0.7);
+  r.stick('chest','elbowR',0.75); r.stick('elbowR','handR',0.75); r.stick('handR','tipR',0.7);
+  r.stick('head','hips',2.2,0.15);
+  // a passive scarf: pure physics, shows how floppy the body is
+  r.scarf=[]; let prev='chest'; for(let i=0;i<7;i++){ const n='s'+i; r.add(n,-0.2-i*0.3,-3.55,0.3,0.35); r.stick(prev,n,i?0.35:0.25); r.scarf.push(n); prev=n; }
+  r.knees=['kneeL','kneeR'];
+  r.drives=[
+    {pt:'hips',voice:()=>r.six?VI.rightthere:-1,sMin:0.045,sMax:0.2,kick:[0.14,0],label:'hips'},
+    {pt:'chest',voice:VI.edge,sMin:0.05,sMax:0.18,kick:[0.1,-0.03],label:'chest'},
+    {pt:'head',voice:VI.air,sMin:0.04,sMax:0.15,kick:[-0.05,-0.1],label:'head'},
+    {pt:'tipL',voice:VI.body,sMin:0.015,sMax:0.16,kick:[-0.2,-0.18],screen:true,label:'dagger L'},
+    {pt:'tipR',voice:VI.newpoint,sMin:0.015,sMax:0.16,kick:[0.2,-0.18],screen:true,label:'dagger R'}];
+  r.bones=[['chest','hips',6],['head','chest',3.5],['hips','kneeL',4.5],['kneeL','footL',4],['hips','kneeR',4.5],['kneeR','footR',4],
+    ['chest','elbowL',3.5],['elbowL','handL',3],['chest','elbowR',3.5],['elbowR','handR',3]];
+  r.targets=function(R,gy,t){
+    const f=this.f, low=VOICES[VI.low].norm, body=VOICES[VI.body].norm, edge=VOICES[VI.edge].norm, air=VOICES[VI.air].norm;
+    const np=VOICES[VI.newpoint].norm, rt=this.six?VOICES[VI.rightthere].norm:0;
+    const hips=[R+Math.sin(this.ph.hip)*rt*0.55*U, gy-2.2*U+rt*0.3*U+low*0.25*U];
+    const chest=[hips[0]+f*edge*0.45*U+Math.sin(t*1.7)*0.08*U, gy-3.55*U+edge*0.1*U+low*0.2*U];
+    const head=[chest[0]-f*air*0.25*U+Math.sin(t*2.3)*air*0.25*U, gy-4.4*U-air*0.3*U+low*0.2*U];
+    const pr=clamp((VOICES[VI.newpoint].midi-60)/24,-0.4,1);
+    const phL=0.25+body*2.5+0.35*Math.sin(this.ph.L), phR=0.25+np*1.5+pr*1.0+0.35*Math.sin(this.ph.R); // 0 = hanging, PI = overhead
+    return {hips,chest,head,
+      tipL:[chest[0]-Math.sin(phL)*2.05*U, chest[1]+Math.cos(phL)*2.05*U],
+      tipR:[chest[0]+Math.sin(phR)*2.05*U, chest[1]+Math.cos(phR)*2.05*U]};
+  };
+  r.onVoice=function(v){ if(v===VI.body) this.ph.L+=Math.PI/2; else if(v===VI.newpoint) this.ph.R+=Math.PI/2; else if(v===VI.rightthere&&this.six) this.ph.hip+=Math.PI; };
+  r.onShared=function(){ this.ph.L+=Math.PI; this.ph.R+=Math.PI; if(F.fluxPeak>1.5) this.jump(0.1); };
+  r.draw=function(){
+    const sc=U/50, P=this.p, col=rgba(mix([236,200,222],[255,255,255],this.flash),0.95);
+    this.drawShadow();
+    g.strokeStyle=rgba(mix([255,130,190],[255,255,255],this.flash),0.75); g.lineWidth=3.5*sc; g.lineCap='round';
+    g.beginPath(); g.moveTo(P.chest.x,P.chest.y);
+    for(let i=0;i<this.scarf.length-1;i++){ const a=P[this.scarf[i]], b=P[this.scarf[i+1]]; g.quadraticCurveTo(a.x,a.y,(a.x+b.x)/2,(a.y+b.y)/2); }
+    g.stroke();
+    this.drawBones(col,sc); this.drawBlade('handL','tipL',VI.body,2.4,sc); this.drawBlade('handR','tipR',VI.newpoint,2.4,sc); this.drawJoints(sc);
+  };
+  r.plantFeet(); return r;
+}
+let rigs=[];
+
+// ====================================================================== vivarium: canopy -> clouds, water -> drainage, soil -> ground
+const SPECIES={beetle:'Hammer-beetle',wader:'Rope-wader',moth:'Scrape-moth'}, VERB={beetle:'struck',wader:'held',moth:'scraped'};
+let vpend=[]; const vlog=[];
+function materialWord(cent,flat){ if(flat>0.4) return 'air'; if(cent<350) return 'skin'; if(cent<1100) return 'wood'; if(cent<3000) return flat>0.2?'metal':'wood'; return flat>0.15?'metal':'glass'; }
+// stratum from the centroid of the NEW energy (positive spectral difference) at the onset:
+// where the struck thing lives, not where the whole sustained mix happens to sit.
+const stratumOf=fc=>fc<400?'soil':fc>3000?'canopy':'water';
+// attack/decay is measured inside that stratum's band, so a kick over a held pad still reads as a strike
+const stratumE=s=>s==='soil'?F.vb[0]+F.vb[1]:s==='water'?F.vb[2]:F.vb[3];
+function vivOnset(t){ const tot=F.bflux.reduce((a,b)=>a+b,0)||1; const sh=F.bflux.map(v=>v/tot).sort((a,b)=>b-a);
+  const stratum=stratumOf(F.fcent), e=stratumE(stratum);
+  vpend.push({t,age:0,stratum,peak:e,trail:[e],cent:F.cent,flat:F.flat,n:1,pan:F.pan,db:F.db,margin:sh[0]-sh[1]}); }
+function vivStep(dt){ for(let i=vpend.length-1;i>=0;i--){ const p=vpend[i], e=stratumE(p.stratum); p.age+=dt; p.trail.push(e); p.cent+=F.cent; p.flat+=F.flat; p.n++; if(e>p.peak) p.peak=e;
+  if(p.age>=0.15){ vpend.splice(i,1); vivClassify(p); } } }
+function vivClassify(p){
+  const cent=p.cent/p.n, flat=p.flat/p.n, tail=p.trail.slice(-3).reduce((a,b)=>a+b,0)/3, ratio=tail/(p.peak+1e-9);
+  const kind=flat>0.4?'moth':(ratio<0.55?'beetle':'wader');
+  const stratum=p.stratum;
+  const loud=clamp((p.db+60)/60,0,1), pan=clamp(p.pan*2,-1,1);
+  const made=stratum==='canopy'?spawnCloud(kind,loud,pan):stratum==='water'?addTributary(kind,loud,pan,p.t):deposit(kind,loud,pan);
+  vlog.unshift(`${fmtT(p.t)} ${SPECIES[kind]} ${VERB[kind]} ${materialWord(cent,flat)} · ${stratum} → ${made}`); if(vlog.length>4) vlog.length=4;
+}
+
+// ---------------------------------------------------------------- canopy: clouds + birds
+const clouds=[], birds=[];
+function spawnCloud(kind,loud,pan){
+  const x=W*clamp(0.5+pan*0.45+(Math.random()-0.5)*0.3,0.05,0.95), y=H*(0.05+Math.random()*0.24), s=U/40;
+  const c={kind,x,y,vx:-(3+Math.random()*9)*W/1400,life:0,max:kind==='wader'?45:kind==='beetle'?32:20,loud,puffs:[]};
+  if(kind==='beetle'){ const n=4+Math.round(loud*5), r=(14+loud*26)*s;
+    for(let i=0;i<n;i++) c.puffs.push({dx:(i-(n-1)/2)*r*0.7+(Math.random()-0.5)*r*0.4, dy:-Math.sin(i/((n-1)||1)*Math.PI)*r*0.6+(Math.random()-0.5)*r*0.2, r:r*(0.6+Math.random()*0.5)}); }
+  else if(kind==='wader'){ c.w=W*(0.12+0.25*loud); c.h=(4+loud*8)*s; }
+  else { const n=3+Math.round(loud*3); for(let i=0;i<n;i++) c.puffs.push({dx:(Math.random()-0.5)*W*0.08,dy:(Math.random()-0.5)*20*s,len:W*(0.04+Math.random()*0.06),curl:(Math.random()-0.5)*30*s});
+    const dir=Math.random()<0.5?-1:1, nb=3+Math.round(loud*4);
+    for(let i=0;i<nb;i++) birds.push({x:x-dir*i*14*s,y:y+30*s+Math.abs(i-nb/2)*7*s,vx:dir*(40+Math.random()*20)*s,ph:Math.random()*6,life:0}); }
+  clouds.push(c); if(clouds.length>32) clouds.shift(); if(birds.length>80) birds.splice(0,birds.length-80);
+  return kind==='beetle'?'cumulus':kind==='wader'?'stratus':'cirrus + birds';
+}
+
+// ---------------------------------------------------------------- soil: the ground profile, boulders, plane features
+const PROF_N=160, prof=new Float32Array(PROF_N), rocks=[], plane=[]; let erodeClock=0;
+function profAt(x){ const f=clamp(x/W,0,1)*(PROF_N-1), i=Math.floor(f), k=f-i; return lerp(prof[i],prof[Math.min(PROF_N-1,i+1)],k)*H; }
+function groundY(x){ return STAGE-profAt(x); }
+function deposit(kind,loud,pan){
+  const xf=clamp(0.5+pan*0.45+(Math.random()-0.5)*0.5,0.02,0.98);
+  const sig=kind==='beetle'?0.012:kind==='wader'?0.07:0.04, amp=kind==='beetle'?0.01+loud*0.018:kind==='wader'?0.005+loud*0.012:0;
+  for(let i=0;i<PROF_N;i++){ const d=(i/(PROF_N-1)-xf)/sig; if(Math.abs(d)>3.5) continue; const w=Math.exp(-d*d*0.5);
+    prof[i]=clamp(prof[i]+(kind==='moth'?(Math.random()-0.4)*0.004*w:amp*w),0,0.085); }
+  if(kind==='beetle'){ rocks.push({xf,r:0.1+loud*0.28,l:20+Math.random()*14,seed:Math.random()*9}); if(rocks.length>40) rocks.shift(); }
+  plane.push({kind,u:clamp(xf+(Math.random()-0.5)*0.2,0,1),v:0.06+Math.random()*0.8,s:loud,seed:Math.random()*99});
+  if(plane.length>220) plane.shift(); plane.sort((a,b)=>a.v-b.v);
+  return kind==='beetle'?'boulder':kind==='wader'?'dune':'gravel';
+}
+
+// ---------------------------------------------------------------- water: drainage network with Strahler hierarchy + basins
+const net={nodes:[],dirty:true,lastBasin:0,total:0}, pulses=[];
+function resetNet(){ net.nodes=[{u:0.5,v:0.84,parent:-1,flow:0,order:1,kids:[]}]; net.dirty=true; net.total=0; pulses.length=0; }
+function proj(u,v){ return [W/2+(u-0.5)*W*(0.55+0.55*v), HORIZON+(STAGE-HORIZON)*Math.pow(v,1.35)]; }
+function addFlow(i,amt){ const path=[]; while(i>=0){ net.nodes[i].flow+=amt; path.push(i); i=net.nodes[i].parent; } net.total+=amt; return path; }
+function newNode(u,v,parent){ const n={u,v,parent,flow:0,order:1,kids:[]}; net.nodes.push(n); const id=net.nodes.length-1; if(parent>=0) net.nodes[parent].kids.push(id); return id; }
+let lastSource=-9;
+function addTributary(kind,loud,pan,t){
+  const N=net.nodes, amt=loud+0.1;
+  const su=clamp(0.5+pan*0.45+(Math.random()-0.5)*0.35,0.02,0.98), sv=kind==='beetle'?0.25+Math.random()*0.5:0.02+Math.random()*0.35;
+  if(t<lastSource) lastSource=-9;
+  // most water specimens deepen the nearest channel; a new source is cut at most every 0.6 s,
+  // so flow concentrates and a real hierarchy (high Strahler orders) forms instead of a mesh
+  if(N.length>1&&(N.length>360||t-lastSource<0.6)){
+    let best=1,bd=1e9; for(let i=1;i<N.length;i++){ const d=Math.abs(N[i].u-su)+Math.abs(N[i].v-sv)*0.5; if(d<bd){bd=d;best=i;} }
+    pulses.push({path:addFlow(best,amt),k:0}); return 'deepened channel';
+  }
+  lastSource=t;
+  let best=0,bd=1e9; N.forEach((n,i)=>{ if(n.v<sv+0.05) return; const d=Math.hypot((n.u-su)*2.5,(n.v-sv)*0.8); if(d<bd){bd=d;best=i;} });
+  const T=N[best], dist=Math.hypot((T.u-su)*1.5,T.v-sv);
+  const segs=Math.max(kind==='beetle'?1:kind==='wader'?3:2,Math.ceil(dist/0.07)), mean=kind==='wader'?0.03:0.015;
+  const mk=(u0,v0)=>{ let parent=best; for(let k=segs-1;k>=1;k--){ const f=k/segs; parent=newNode(lerp(u0,T.u,f)+(Math.random()-0.5)*mean*2,lerp(v0,T.v,f),parent); } return newNode(u0,v0,parent); };
+  const src=mk(su,sv); pulses.push({path:addFlow(src,amt),k:0});
+  if(kind==='moth'){ const b=mk(clamp(su+(Math.random()-0.5)*0.06,0,1),clamp(sv+0.03,0,0.9)); addFlow(b,amt*0.5); }
+  net.dirty=true;
+  return kind==='beetle'?'gully':kind==='wader'?'tributary':'braided channel';
+}
+function strahler(i){ const n=net.nodes[i]; if(!n.kids.length) return n.order=1; let mx=0,c=0; for(const k of n.kids){ const o=strahler(k); if(o>mx){mx=o;c=1;} else if(o===mx) c++; } return n.order=c>=2?mx+1:mx; }
+function branchOf(i){ const N=net.nodes; while(N[i].parent>0) i=N[i].parent; return i; }
+function renderBasins(){
+  const N=net.nodes; strahler(0); bcx.clearRect(0,0,basinCv.width,basinCv.height); if(N.length<2) return;
+  const GU=80, GV=28;
+  for(let gv=0;gv<GV;gv++) for(let gu=0;gu<GU;gu++){
+    const u=(gu+0.5)/GU, v=(gv+0.5)/GV; let best=-1,bd=1e9;
+    for(let i=1;i<N.length;i++){ const d=Math.hypot((N[i].u-u)*1.6,N[i].v-v); if(d<bd){bd=d;best=i;} }
+    if(best<0||bd>0.35) continue;
+    const br=branchOf(best), hue=(br*67)%360, o=N[best].order;
+    const a=proj(gu/GU,gv/GV), b=proj((gu+1)/GU,gv/GV), c=proj((gu+1)/GU,(gv+1)/GV), d=proj(gu/GU,(gv+1)/GV);
+    bcx.fillStyle=`hsla(${hue},35%,${20+o*5}%,${0.05+0.025*o})`; bcx.beginPath();
+    bcx.moveTo(a[0],a[1]-HORIZON); bcx.lineTo(b[0],b[1]-HORIZON); bcx.lineTo(c[0],c[1]-HORIZON); bcx.lineTo(d[0],d[1]-HORIZON); bcx.fill();
+  }
+  net.dirty=false;
+}
+
+// ====================================================================== world update
+function stepWorld(dt,pt){
+  const wind=F.pan*10*(W/1400);
+  for(let i=clouds.length-1;i>=0;i--){ const c=clouds[i]; c.x+=(c.vx+wind)*dt; c.life+=dt; if(c.life>c.max||c.x<-W*0.4) clouds.splice(i,1); }
+  for(let i=birds.length-1;i>=0;i--){ const b=birds[i]; b.x+=b.vx*dt; b.ph+=dt*9; b.life+=dt; if(b.x<-50||b.x>W+50||b.life>40) birds.splice(i,1); }
+  erodeClock+=dt;
+  if(erodeClock>0.25){ erodeClock=0; const c=prof.slice(); for(let i=0;i<PROF_N;i++) prof[i]=(0.25*c[Math.max(0,i-1)]+0.5*c[i]+0.25*c[Math.min(PROF_N-1,i+1)])*0.998; }
+  for(let i=pulses.length-1;i>=0;i--){ pulses[i].k+=dt*7; if(pulses[i].k>=pulses[i].path.length-1) pulses.splice(i,1); }
+  if(net.dirty&&pt-net.lastBasin>0.4){ net.lastBasin=pt; renderBasins(); }
+  capFlash=Math.max(0,capFlash-dt*2.5);
+}
+
+// ====================================================================== drawing
+const stars=[]; for(let i=0;i<160;i++) stars.push({x:Math.random(),y:Math.random(),s:Math.random()*1.2+0.3,p:Math.random()*6});
+const lastWarm=()=>captures.length?captures[captures.length-1].warm:0.2;
+function drawSky(pt){
+  const s=g.createLinearGradient(0,0,0,HORIZON); s.addColorStop(0,'#04050b'); s.addColorStop(0.65,'#0e1222'); s.addColorStop(1,'#2a2331');
+  g.fillStyle=s; g.fillRect(0,0,W,HORIZON+4);
+  for(const st of stars){ g.fillStyle=`rgba(225,225,255,${0.12+0.14*Math.sin(pt*1.1+st.p)})`; g.fillRect(st.x*W,st.y*HORIZON*0.9,st.s,st.s); }
+}
+const layers=[{segW:()=>W/18,amp:1.0,base:0,seed:11,scroll:0,cool:[58,66,92],warm:[110,66,56]},
+              {segW:()=>W/7, amp:0.62,base:0.012,seed:47,scroll:0,cool:[30,34,48],warm:[58,34,30]}];
+function segAt(i){ if(!segments.length||i<0) return DEFAULT_SEG; return segments[Math.min(i,segments.length-1)]; }
+function drawRidges(dt){
+  for(const L of layers){
+    const sw=L.segW(), target=segments.length*sw-W; L.scroll+=(target-L.scroll)*Math.min(1,dt*3);
+    const base=HORIZON+L.base*H, pts=[];
+    for(let x=0;x<=W+3;x+=3){
+      const gx=x+L.scroll, fi=gx/sw, i=Math.floor(fi), tt=fi-i, pa=segAt(i), pb=segAt(i+1), k=tt<0.6?0:smooth((tt-0.6)/0.4);
+      const c=lerp(pa.c,pb.c,k), cov=lerp(pa.cov,pb.cov,k);
+      const A=(0.035+0.11*cov+0.13*c)*H*L.amp;
+      const shape=fbm(gx/(W*0.35),1.6,0.5,L.seed+99)*0.5+0.5;
+      const det=fbm(gx/(W*0.075),1+c*6,0.38+0.27*c,L.seed); // octaves = complexity
+      pts.push(base-Math.max(2,A*(0.55+0.45*shape)+A*det*(0.25+0.85*c)));
+    }
+    const gr=g.createLinearGradient(0,0,W,0), first=Math.floor(L.scroll/sw);
+    for(let i=first;i<=first+Math.ceil(W/sw)+1;i++){ const p=clamp((i+0.5)*sw-L.scroll,0,W)/W; gr.addColorStop(p,rgba(mix(L.cool,L.warm,segAt(i).warm),1)); }
+    g.fillStyle=gr; g.beginPath(); g.moveTo(0,base+H*0.02); pts.forEach((y,j)=>g.lineTo(j*3,y)); g.lineTo(W,base+H*0.02); g.closePath(); g.fill();
+    g.strokeStyle='rgba(230,220,200,0.12)'; g.lineWidth=1; g.beginPath(); pts.forEach((y,j)=>j?g.lineTo(j*3,y):g.moveTo(0,y)); g.stroke();
+  }
+}
+function drawClouds(){
+  const col=mix([170,180,205],[215,165,145],lastWarm()*0.6);
+  for(const c of clouds){
+    const a=smooth(Math.min(1,c.life/2))*smooth(clamp((c.max-c.life)/4,0,1));
+    if(c.kind==='beetle'){ g.fillStyle=rgba(col,0.09*a); for(const p of c.puffs){ g.beginPath(); g.arc(c.x+p.dx,c.y+p.dy,p.r,0,7); g.fill(); }
+      g.fillStyle=rgba([240,240,250],0.06*a); for(const p of c.puffs){ g.beginPath(); g.arc(c.x+p.dx-p.r*0.2,c.y+p.dy-p.r*0.25,p.r*0.6,0,7); g.fill(); } }
+    else if(c.kind==='wader'){ g.fillStyle=rgba(col,0.13*a); g.beginPath(); g.ellipse(c.x,c.y,c.w/2,c.h,0,0,7); g.fill(); g.beginPath(); g.ellipse(c.x+c.w*0.1,c.y-c.h*0.6,c.w*0.35,c.h*0.6,0,0,7); g.fill(); }
+    else { g.strokeStyle=rgba(col,0.22*a); g.lineWidth=1.4; for(const p of c.puffs){ g.beginPath(); g.moveTo(c.x+p.dx,c.y+p.dy); g.quadraticCurveTo(c.x+p.dx+p.len/2,c.y+p.dy+p.curl,c.x+p.dx+p.len,c.y+p.dy-p.curl*0.3); g.stroke(); } }
+  }
+  g.strokeStyle='rgba(20,20,28,0.85)'; g.lineWidth=1.4;
+  for(const b of birds){ const w=6*U/40, f=Math.sin(b.ph)*3*U/40; g.beginPath(); g.moveTo(b.x-w,b.y-f); g.quadraticCurveTo(b.x-w*0.4,b.y-2,b.x,b.y); g.quadraticCurveTo(b.x+w*0.4,b.y-2,b.x+w,b.y-f); g.stroke(); }
+}
+function drawMedallion(pt){
+  const {cx,cy,R}=MED, warm=lastWarm();
+  const glow=g.createRadialGradient(cx,cy,R*0.8,cx,cy,R*2.2); glow.addColorStop(0,rgba(mix([200,190,160],[230,140,110],warm),0.16)); glow.addColorStop(1,'rgba(0,0,0,0)');
+  g.fillStyle=glow; g.beginPath(); g.arc(cx,cy,R*2.2,0,7); g.fill();
+  g.save(); g.beginPath(); g.arc(cx,cy,R,0,7); g.clip();
+  g.fillStyle='#07070c'; g.fillRect(cx-R,cy-R,R*2,R*2);
+  g.drawImage(accum,cx-R,cy-R,R*2,R*2);
+  const s=R*0.92;
+  g.globalCompositeOperation='lighter'; g.lineCap='round';
+  for(const br of bridges){ if(br.snapped) continue; const A=lives[br.a], B=lives[br.b], sag=sagOf(br,A,B);
+    const x0=cx+A.x*s, y0=cy+A.y*s, x1=cx+B.x*s, y1=cy+B.y*s;
+    g.strokeStyle=bridgeColor(br.tension,0.15+0.5*br.thick); g.lineWidth=0.6+br.thick*2.5;
+    g.beginPath(); g.moveTo(x0,y0); g.quadraticCurveTo((x0+x1)/2,(y0+y1)/2+sag*s,x1,y1); g.stroke(); }
+  g.globalCompositeOperation='source-over';
+  for(const l of lives){ const x=cx+l.x*s, y=cy+l.y*s; g.fillStyle=`hsla(${l.hue},50%,${30+l.energy*45}%,0.95)`; g.beginPath(); g.arc(x,y,2+l.energy*3,0,7); g.fill();
+    if(showLabels){ g.font='9px Georgia'; g.textAlign='center'; g.fillStyle=`hsla(${l.hue},40%,70%,.7)`; g.fillText(l.name,x,y-6); } }
+  g.restore();
+  // rim + exposure progress
+  const m=CAP_MODES[capMode], prog=m.period?expo/m.period:Math.max(linesDrawn/MAXLINES,expo/8);
+  g.strokeStyle='rgba(220,200,160,0.3)'; g.lineWidth=1.2; g.beginPath(); g.arc(cx,cy,R,0,7); g.stroke();
+  g.strokeStyle='rgba(240,220,170,0.75)'; g.lineWidth=2; g.beginPath(); g.arc(cx,cy,R+5,-Math.PI/2,-Math.PI/2+clamp(prog,0,1)*Math.PI*2); g.stroke();
+  if(capFlash>0){ g.strokeStyle=`rgba(255,255,255,${capFlash})`; g.lineWidth=3; g.beginPath(); g.arc(cx,cy,R+5+(1-capFlash)*18,0,7); g.stroke(); }
+  g.font='10px system-ui'; g.textAlign='center'; g.fillStyle='rgba(220,210,185,.6)';
+  g.fillText(`COMMONS · ${m.label} exposure · ${linesDrawn}/${MAXLINES} lines`,cx,cy+R+20);
+  const lc=captures[captures.length-1]; if(lc) g.fillText(`last capture: complexity ${lc.c.toFixed(2)} · ink ${(lc.cov*100|0)}% · warmth ${lc.warm.toFixed(2)}`,cx,cy+R+34);
+}
+function drawGround(){
+  const gr=g.createLinearGradient(0,HORIZON,0,STAGE); gr.addColorStop(0,'#17150f'); gr.addColorStop(1,'#2a2116');
+  g.fillStyle=gr; g.fillRect(0,HORIZON,W,STAGE-HORIZON+2);
+  g.drawImage(basinCv,0,HORIZON);
+  for(const f of plane){ const [x,y]=proj(f.u,f.v), sc=(0.35+0.9*f.v)*U/40;
+    if(f.kind==='beetle'){ g.fillStyle=`hsl(30,10%,${18+f.seed%10}%)`; g.beginPath(); g.ellipse(x,y,(5+f.s*9)*sc,(3+f.s*5)*sc,0,Math.PI,0); g.fill(); }
+    else if(f.kind==='wader'){ g.fillStyle='rgba(70,58,38,0.5)'; g.beginPath(); g.ellipse(x,y,(20+f.s*30)*sc,(4+f.s*6)*sc,0,Math.PI,0); g.fill(); }
+    else { g.strokeStyle='rgba(110,120,70,0.55)'; g.lineWidth=1; for(let k=0;k<4;k++){ const ox=(hash(k,f.seed)-0.5)*14*sc; g.beginPath(); g.moveTo(x+ox,y); g.lineTo(x+ox+(hash(k+5,f.seed)-0.5)*4*sc,y-(4+hash(k+9,f.seed)*6)*sc); g.stroke(); } } }
+  // rivers, thickest first
+  const N=net.nodes; g.lineCap='round';
+  const order=N.map((n,i)=>i).filter(i=>i>0).sort((a,b)=>N[b].flow-N[a].flow);
+  for(const i of order){ const n=N[i], p=N[n.parent], a=proj(n.u,n.v), b=proj(p.u,p.v);
+    g.strokeStyle=`hsla(205,60%,${36+n.order*8}%,0.85)`; g.lineWidth=(0.5+Math.pow(n.flow,0.4)*1.1)*(0.35+0.9*n.v)*U/50;
+    g.beginPath(); g.moveTo(a[0],a[1]); g.lineTo(b[0],b[1]); g.stroke(); }
+  for(const pu of pulses){ const i=Math.floor(pu.k), k=pu.k-i, A=N[pu.path[i]], B=N[pu.path[Math.min(i+1,pu.path.length-1)]]; const p=proj(lerp(A.u,B.u,k),lerp(A.v,B.v,k));
+    g.fillStyle='rgba(200,235,255,0.9)'; g.beginPath(); g.arc(p[0],p[1],2.2,0,7); g.fill(); }
+  const [lx,ly]=proj(0.5,0.84), lw=Math.min(W*0.14,W*(0.02+Math.sqrt(net.total)*0.004));
+  g.fillStyle='rgba(60,110,150,0.75)'; g.beginPath(); g.ellipse(lx,ly,lw,lw*0.16,0,0,7); g.fill();
+  g.strokeStyle='rgba(170,210,235,0.3)'; g.lineWidth=1; g.stroke();
+}
+function drawFront(){
+  const step=W/(PROF_N-1);
+  const gr=g.createLinearGradient(0,STAGE-H*0.09,0,H); gr.addColorStop(0,'#33261a'); gr.addColorStop(1,'#0e0a06');
+  g.fillStyle=gr; g.beginPath(); g.moveTo(0,H); for(let i=0;i<PROF_N;i++) g.lineTo(i*step,STAGE-prof[i]*H); g.lineTo(W,H); g.closePath(); g.fill();
+  for(let k=1;k<6;k++){ g.strokeStyle=`rgba(120,90,60,${0.14-k*0.02})`; g.lineWidth=1; g.beginPath();
+    for(let i=0;i<PROF_N;i++){ const y=STAGE-prof[i]*H*(1-k*0.15)+k*k*5; i?g.lineTo(i*step,y):g.moveTo(0,y); } g.stroke(); }
+  g.strokeStyle='rgba(170,140,100,0.35)'; g.lineWidth=1.5; g.beginPath(); for(let i=0;i<PROF_N;i++){ const y=STAGE-prof[i]*H; i?g.lineTo(i*step,y):g.moveTo(0,y); } g.stroke();
+  for(const r of rocks){ const x=r.xf*W, y=groundY(x)+2, rr=r.r*U;
+    g.fillStyle=`hsl(28,8%,${r.l}%)`; g.beginPath(); for(let k=0;k<=8;k++){ const a=Math.PI+k/8*Math.PI, q=rr*(0.8+0.3*hash(k,r.seed)); g.lineTo(x+Math.cos(a)*q,y+Math.sin(a)*q*0.75); } g.fill(); }
+}
+function drawStrip(){
+  // the evolutionary overview: every exposure, newest on the right, filed in the strata
+  const sz=clamp((H-STAGE-62)*0.75,26,64), gap=6, y=H-48-sz-12; let x=W-16-sz;
+  g.font='9px system-ui'; g.textAlign='left'; g.fillStyle='rgba(220,200,160,.45)'; g.fillText('EXPOSURES (newest →)',14,y-5);
+  for(let i=captures.length-1;i>=0&&x>10;i--,x-=sz+gap){ const c=captures[i], a=clamp(x/(W*0.35),0.25,1);
+    g.save(); g.globalAlpha=a; g.beginPath(); g.arc(x+sz/2,y+sz/2,sz/2,0,7); g.fillStyle='#07070c'; g.fill(); g.clip(); g.drawImage(c.thumb,x,y,sz,sz); g.restore();
+    g.globalAlpha=a; g.fillStyle=rgba(mix([180,190,210],[230,120,90],c.warm),0.8); g.fillRect(x,y+sz+3,sz*c.c,3); g.globalAlpha=1; }
+}
+function drawFlashes(){
+  for(const r of rigs) if(r.flash>0.3){ const P=r.p.head; g.fillStyle=`rgba(255,255,255,${r.flash})`; g.font='italic 15px Georgia'; g.textAlign='center'; g.fillText('shared cause',P.x,P.y-0.9*U); }
+}
+
+// ====================================================================== panel
+let showLabels=false, panelClock=0;
+function vName(v,r){ return `<b style="color:${rgba(VOICES[v].col,1)}">${VOICES[v].name}</b> (${r.jointOf(v)})`; }
+function tell(r){
+  const L=r.last; if(!L) return '<span class="dim">waiting for a first cause…</span>';
+  if(L.shared) return `<span class="sh">SHARED CAUSE</span> ${fmtT(L.t)}: every point claims the downbeat.`;
+  if(L.m.length===1) return `${fmtT(L.t)} ${vName(L.cause,r)} moved alone.`;
+  return `${fmtT(L.t)} ${vName(L.cause,r)} moved; `+L.m.slice(1).map((v,i)=>`${vName(v,r)} +${L.dms[i+1].toFixed(0)}ms`).join(', ')+' followed.'+(L.contested?' <i>close call</i>':'');
+}
+function counts(r){ return r.voices().map(v=>`<span style="color:${rgba(VOICES[v].col,1)}">${r.jointOf(v)} ${r.caused[v]||0}</span>`).join(' · ')+` · <span style="color:#fff">shared ${r.sharedN}</span>`; }
+function updatePanel(){
+  const [fi,da]=rigs; const lc=captures[captures.length-1];
+  $('panel').innerHTML=
+    `<h3>Fighter · 4 points · caused</h3><div>${tell(fi)}</div><div class="dim">${counts(fi)}</div>`+
+    `<h3>Dancer · ${da.six?6:5} points · caused</h3><div>${tell(da)}</div><div class="dim">${counts(da)}</div>`+
+    `<h3>Vivarium → foreground</h3>`+(vlog.length?vlog.map(s=>`<div class="log">${s}</div>`).join(''):'<div class="dim">no specimens yet</div>')+
+    `<div class="dim">clouds ${clouds.length} · river nodes ${net.nodes.length-1} (max order ${net.nodes[0].order}) · boulders ${rocks.length}</div>`+
+    `<h3>Commons → background</h3><div class="dim">${captures.length} exposures · ${CAP_MODES[capMode].label}${lc?` · last c=${lc.c.toFixed(2)} in ${lc.dur.toFixed(1)}s`:''}</div>`+
+    `<div class="dim" style="margin-top:4px">${grudgeInfo}</div>`;
+}
+
+// ====================================================================== song lifecycle
+function newSong(){
+  resetDetectors(); caused=new Array(NV).fill(0); loadGrudges();
+  rigs.forEach(r=>r.reset());
+  captures.length=0; segments.length=0; ag.clearRect(0,0,accum.width,accum.height); linesDrawn=0; expo=0; sampleClock=0;
+  clouds.length=0; birds.length=0; prof.fill(0); rocks.length=0; plane.length=0; resetNet(); vlog.length=0;
+  rigs.forEach(r=>r.respawn());
+}
+function onSongEnd(){
+  if(!caused.some(x=>x)) return;
+  try{ localStorage.setItem(GRUDGE_KEY,JSON.stringify({saved:new Date().toISOString(),track:trackName,caused})); }catch(e){}
+}
+function saveOverview(){
+  if(!captures.length) return;
+  const cols=Math.min(20,captures.length), rows=Math.ceil(captures.length/cols), S=72, P=6, c=document.createElement('canvas');
+  c.width=cols*(S+P)+P; c.height=rows*(S+P+8)+P; const x=c.getContext('2d'); x.fillStyle='#05060a'; x.fillRect(0,0,c.width,c.height);
+  captures.forEach((cp,i)=>{ const cx=P+(i%cols)*(S+P), cy=P+Math.floor(i/cols)*(S+P+8);
+    x.save(); x.beginPath(); x.arc(cx+S/2,cy+S/2,S/2,0,7); x.fillStyle='#0a0a10'; x.fill(); x.clip(); x.drawImage(cp.thumb,cx,cy); x.restore();
+    x.fillStyle=rgba(mix([180,190,210],[230,120,90],cp.warm),0.9); x.fillRect(cx,cy+S+2,S*cp.c,3); });
+  c.toBlob(b=>{ const a=document.createElement('a'); a.href=URL.createObjectURL(b); a.download='fault-landscape-exposures.png'; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),2000); });
+}
+
+// ====================================================================== loop
+let lastTs=performance.now(), physAcc=0, seeking=false;
+function frame(ts){
+  requestAnimationFrame(frame);
+  const dt=Math.min(0.05,(ts-lastTs)/1000); lastTs=ts; const pt=ts/1000;
+  if(ac&&playing){
+    const t=now(), {onsets,vivOn}=analyseFast(t,dt); analyseSlow(dt);
+    for(const o of onsets) pend.push(o); resolvePending(t,pt);
+    if(vivOn) vivOnset(t); vivStep(dt);
+    exposure(dt);
+  } else { VOICES.forEach(v=>v.norm*=Math.pow(0.3,dt)); lives.forEach(l=>l.energy*=0.95); F.fluxN*=0.9; }
+  stepCommons(dt); stepWorld(dt,pt);
+  rigs.forEach(r=>r.update(dt));
+  physAcc+=dt; let n=0; while(physAcc>=1/60&&n<4){ rigs.forEach(r=>r.step(1/60,pt)); physAcc-=1/60; n++; } if(n>=4) physAcc=0;
+  drawSky(pt); drawRidges(dt); drawClouds(); drawMedallion(pt); drawGround(); drawFront(); drawStrip();
+  rigs.forEach(r=>r.draw()); drawFlashes();
+  if(buffer){ const t=now(); $('time').textContent=fmt(t)+' / '+fmt(buffer.duration); if(!seeking) $('seek').value=Math.round(t/buffer.duration*1000); }
+  panelClock+=dt; if(panelClock>0.15){ panelClock=0; updatePanel(); }
+}
+
+// ====================================================================== UI
+function resize(){
+  DPR=Math.min(2,devicePixelRatio||1); W=innerWidth; H=innerHeight;
+  cv.width=W*DPR|0; cv.height=H*DPR|0; g.setTransform(DPR,0,0,DPR,0,0);
+  U=H*0.052; HORIZON=H*0.57; STAGE=H*0.83;
+  MED.R=Math.round(Math.min(W,H)*0.12); MED.cx=W-MED.R-30; MED.cy=MED.R+30;
+  accum.width=accum.height=Math.ceil(MED.R*2*DPR); ag=accum.getContext('2d'); linesDrawn=0;
+  basinCv.width=Math.max(1,W|0); basinCv.height=Math.max(1,(STAGE-HORIZON)|0); net.dirty=true;
+  rigs.forEach(r=>r.respawn());
+}
+function fadeIntro(){ $('intro').style.opacity=0; }
+setTimeout(fadeIntro,9000);
+async function runDemo(){ ensureAC(); if(ac.state==='suspended') await ac.resume(); vlog.unshift('composing demo…'); const b=await makeDemo(); trackName='demo'; startSong(b); }
+$('open').onclick=()=>$('file').click();
+$('file').onchange=e=>{ if(e.target.files[0]) loadFile(e.target.files[0]); e.target.value=''; };
+$('demo').onclick=runDemo;
+$('play').onclick=()=>{ ensureAC(); if(!buffer){ runDemo(); return; } if(playing) pause(); else play(); };
+$('seek').oninput=()=>{ seeking=true; };
+$('seek').onchange=e=>{ seeking=false; if(buffer) seek(e.target.value/1000*buffer.duration); };
+const cycleCap=()=>{ capMode=(capMode+1)%CAP_MODES.length; ag.clearRect(0,0,accum.width,accum.height); linesDrawn=0; expo=0; sampleClock=0; $('capBtn').textContent='Exposure '+CAP_MODES[capMode].label; };
+const togglePts=()=>{ const d=rigs[1]; d.six=!d.six; $('ptsBtn').textContent='Dancer '+(d.six?6:5)+' pt'; };
+const toggleLbl=()=>{ showLabels=!showLabels; };
+$('capBtn').onclick=cycleCap; $('ptsBtn').onclick=togglePts; $('lblBtn').onclick=toggleLbl; $('saveBtn').onclick=saveOverview;
+addEventListener('dragover',e=>{ e.preventDefault(); $('drop').style.display='block'; });
+addEventListener('dragleave',()=>{ $('drop').style.display='none'; });
+addEventListener('drop',e=>{ e.preventDefault(); $('drop').style.display='none'; const f=e.dataTransfer.files[0]; if(f) loadFile(f); });
+addEventListener('keydown',e=>{
+  if(e.target.tagName==='INPUT'&&e.target.type!=='range') return;
+  const k=e.key.toLowerCase();
+  if(e.code==='Space'){ e.preventDefault(); $('play').click(); }
+  else if(e.key==='ArrowRight'&&buffer) seek(now()+5);
+  else if(e.key==='ArrowLeft'&&buffer) seek(now()-5);
+  else if(k==='c') cycleCap(); else if(k==='p') togglePts(); else if(k==='l') toggleLbl(); else if(k==='s') saveOverview();
+  else if(k==='r'){ localStorage.removeItem(GRUDGE_KEY); loadGrudges(); }
+  else if(k==='h') $('panel').style.display=$('panel').style.display==='none'?'':'none';
+  else if(k==='d') runDemo(); else if(k==='o') $('open').click();
+});
+addEventListener('resize',resize);
+
+// ====================================================================== init
+resetNet(); resize(); rigs=[makeFighter(),makeDancer()]; loadGrudges(); updatePanel();
+if(/[?&]demo\b/.test(location.search)) runDemo();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
