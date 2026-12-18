@@ -119,6 +119,7 @@
     ui = { back: root.querySelector('.back'), win: root.querySelector('.win'), img: root.querySelector('img'), ta: root.querySelector('textarea'),
       st: root.querySelector('.st'), send: root.querySelector('.send'), scene: root.querySelector('.scene') };
     ui.send.addEventListener('click', sendNote);
+    ui.back.addEventListener('mousedown', e => { e.preventDefault(); ui.ta.focus(); }); // clicking outside keeps typing in the note
     // keep pointer events inside the chat from bubbling to game listeners on window/document
     for (const t of ['pointerdown', 'pointerup', 'pointermove', 'mousedown', 'mouseup', 'mousemove', 'click', 'dblclick', 'wheel', 'contextmenu'])
       host.addEventListener(t, e => e.stopPropagation());
