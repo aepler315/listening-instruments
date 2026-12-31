@@ -128,7 +128,8 @@
   function toast(text, ms = 2500) {
     if (!host) buildUI();
     let t = root.querySelector('.toast'); if (!t) { t = document.createElement('div'); t.className = 'toast'; root.appendChild(t); }
-    t.textContent = text; host.style.display = 'block'; ui.back.style.display = ui.win.style.display = open ? '' : 'none';
+    t.textContent = text; host.style.display = 'block'; host.style.pointerEvents = open ? '' : 'none'; // a toast alone never blocks the page
+    ui.back.style.display = ui.win.style.display = open ? '' : 'none';
     clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.remove(); if (!open) host.style.display = 'none'; }, ms);
   }
 
@@ -146,7 +147,7 @@
       open = true; pauseGame();
       if (!host) buildUI();
       root.querySelector('.toast')?.remove();
-      host.style.display = 'block'; ui.back.style.display = ui.win.style.display = '';
+      host.style.display = 'block'; host.style.pointerEvents = ''; ui.back.style.display = ui.win.style.display = '';
       ui.img.src = shot ? shot.png : ''; ui.scene.textContent = sceneName();
       ui.st.className = 'st'; ui.st.textContent = shot ? `screenshot attached (${shot.layers} canvas layer${shot.layers === 1 ? '' : 's'})` : 'screenshot failed';
       ui.ta.value = ''; ui.send.disabled = false;
@@ -161,6 +162,7 @@
     resumeGame();
   }
   async function sendNote() {
+    if (ui.send.disabled) return; // already saving
     const note = ui.ta.value.trim();
     if (!note) { ui.st.className = 'st err'; ui.st.textContent = 'type a note first'; ui.ta.focus(); return; }
     if (!shot) { ui.st.className = 'st err'; ui.st.textContent = 'no screenshot; press Esc and F1 again'; return; }
