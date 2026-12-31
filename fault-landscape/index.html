@@ -370,8 +370,9 @@ function resolvePending(t,tn){
 // ====================================================================== rigs: verlet bodies driven by voices
 const GRAV=26; // U per s^2  (U ~ 0.38 m)
 const vo=d=>typeof d.voice==='function'?d.voice():d.voice;
+const strongBeat=()=>F.fluxPeak>1.5; // the downbeats strong enough to launch the bodies
 class Rig{
-  constructor(o){ Object.assign(this,{p:{},sticks:[],drives:[],kicks:[],knees:[],flash:0,shiver:0,offX:0,lunge:0,stepS:null,plant:{L:0,R:0},ftgt:{L:[0,0],R:[0,0]},caused:{},last:null,slash:0,ph:{L:0,R:1.5,hip:0},sharedN:0,lastFoot:'L'},o); }
+  constructor(o){ Object.assign(this,{p:{},sticks:[],drives:[],kicks:[],knees:[],flash:0,label:0,shiver:0,offX:0,lunge:0,stepS:null,plant:{L:0,R:0},ftgt:{L:[0,0],R:[0,0]},caused:{},last:null,slash:0,ph:{L:0,R:1.5,hip:0},sharedN:0,lastFoot:'L'},o); }
   get R(){ return this.baseX*W+this.offX; }
   add(n,x,y,m=1,gs=1){ const R=this.R, gy=groundY(R), p={n,x:R+x*this.f*U,y:gy+y*U,m,inv:1/m,gs}; p.px=p.x; p.py=p.y; this.p[n]=p; }
   stick(a,b,len,k=1){ this.sticks.push({a:this.p[a],b:this.p[b],len,k}); }
@@ -425,7 +426,7 @@ class Rig{
     const dms=m.map(v=>(ev.by[v]-ev.by[cause])*1000);
     // the cause moves now; responders move later, in proportion to how late they were
     m.forEach((v,i)=>this.act(v,tn+(i===0?0:0.06+dms[i]*0.003),i===0));
-    if(shared){ this.flash=1; this.sharedN++; this.onShared(tn); } else if(contested) this.shiver=1;
+    if(shared){ this.flash=1; if(strongBeat()) this.label=1; this.sharedN++; this.onShared(tn); } else if(contested) this.shiver=1;
     this.last={t:ev.t,cause,m,dms,shared,contested};
   }
   act(v,at,isCause){
@@ -439,7 +440,7 @@ class Rig{
   }
   jump(h){ for(const k in this.p) this.p[k].py+=h*U; }
   update(dt){
-    this.flash*=Math.pow(0.02,dt); this.shiver=Math.max(0,this.shiver-dt*3);
+    this.flash*=Math.pow(0.02,dt); this.label*=Math.pow(0.02,dt); this.shiver=Math.max(0,this.shiver-dt*3);
     this.slash=Math.max(0,this.slash-dt*3); this.lunge=Math.max(0,this.lunge-dt*1.4);
     const low=VOICES[VI.low]; this.offX+=((low.pan*W*0.05+this.lunge*this.f*0.9*U)-this.offX)*Math.min(1,dt*1.5);
     this.ph.L+=dt*(0.6+2*VOICES[VI.body].norm); this.ph.R+=dt*(0.6+2*VOICES[VI.newpoint].norm); this.ph.hip+=dt*1.2*VOICES[VI.rightthere].norm;
@@ -498,7 +499,7 @@ function makeFighter(){
     return {pelvis,chest,head,tip:[chest[0]+f*Math.cos(a)*3.0*U, chest[1]+Math.sin(a)*3.0*U]};
   };
   r.onVoice=function(v){ if(v===VI.body) this.slash=Math.max(this.slash,1); };
-  r.onShared=function(){ this.slash=1.6; if(F.fluxPeak>1.5){ this.lunge=1; this.jump(0.08); } }; // only strong downbeats launch the body
+  r.onShared=function(){ this.slash=1.6; if(strongBeat()){ this.lunge=1; this.jump(0.08); } }; // only strong downbeats launch the body
   r.draw=function(){
     const sc=U/50, col=rgba(mix([226,212,188],[255,255,255],this.flash),0.95);
     this.drawShadow(); this.drawBones(col,sc); this.drawBlade('hand','tip',VI.body,3,sc); this.drawJoints(sc);
@@ -543,7 +544,7 @@ function makeDancer(){
       tipR:[chest[0]+Math.sin(phR)*2.05*U, chest[1]+Math.cos(phR)*2.05*U]};
   };
   r.onVoice=function(v){ if(v===VI.body) this.ph.L+=Math.PI/2; else if(v===VI.newpoint) this.ph.R+=Math.PI/2; else if(v===VI.rightthere&&this.six) this.ph.hip+=Math.PI; };
-  r.onShared=function(){ this.ph.L+=Math.PI; this.ph.R+=Math.PI; if(F.fluxPeak>1.5) this.jump(0.1); };
+  r.onShared=function(){ this.ph.L+=Math.PI; this.ph.R+=Math.PI; if(strongBeat()) this.jump(0.1); };
   r.draw=function(){
     const sc=U/50, P=this.p, col=rgba(mix([236,200,222],[255,255,255],this.flash),0.95);
     this.drawShadow();
@@ -772,7 +773,7 @@ function drawStrip(){
     g.globalAlpha=a; g.fillStyle=rgba(mix([180,190,210],[230,120,90],c.warm),0.8); g.fillRect(x,y+sz+3,sz*c.c,3); g.globalAlpha=1; }
 }
 function drawFlashes(){
-  for(const r of rigs) if(r.flash>0.3){ const P=r.p.head; g.fillStyle=`rgba(255,255,255,${r.flash})`; g.font='italic 15px Georgia'; g.textAlign='center'; g.fillText('shared cause',P.x,P.y-0.9*U); }
+  for(const r of rigs) if(r.label>0.3){ const P=r.p.head; g.fillStyle=`rgba(255,255,255,${r.label})`; g.font='italic 15px Georgia'; g.textAlign='center'; g.fillText('shared cause',P.x,P.y-0.9*U); }
 }
 
 // ====================================================================== panel

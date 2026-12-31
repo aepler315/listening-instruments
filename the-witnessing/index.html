@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Witnessing — The One True Representation</title>
+<style>
+  html,body{margin:0;height:100%;background:#05060a;overflow:hidden;font-family:Georgia,'Iowan Old Style',serif;color:#d9d3c4}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #hud{position:fixed;left:20px;top:16px;pointer-events:none;letter-spacing:.04em}
+  #hud h1{font-weight:normal;font-size:15px;margin:0;color:#e8dcc0;letter-spacing:.3em;text-transform:uppercase}
+  #hud .sub{font-size:12px;color:#8a8577;font-style:italic;margin-top:4px}
+  #lenses{position:fixed;right:18px;top:14px;display:flex;flex-direction:column;gap:4px;font-size:12px}
+  .lens{cursor:pointer;padding:3px 10px;border:1px solid #2a2a33;border-radius:2px;color:#6d6a62;background:#0a0b10cc;user-select:none;text-align:right}
+  .lens.on{color:#eadfc4;border-color:#6b5f44}
+  .lens b{font-weight:normal;color:#a08c5c;margin-right:6px}
+  #bar{position:fixed;left:0;right:0;bottom:0;padding:10px 20px 14px;background:linear-gradient(transparent,#05060aee 40%);display:flex;align-items:center;gap:14px;font-size:13px}
+  button{background:#0f1016;color:#d9d3c4;border:1px solid #3a3528;padding:6px 12px;font:inherit;cursor:pointer;border-radius:2px}
+  button:hover{border-color:#a08c5c}
+  #time{font-variant-numeric:tabular-nums;color:#a39e90;min-width:96px}
+  #title{color:#e8dcc0;font-style:italic;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:30vw}
+  #intro{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;text-align:center;pointer-events:none;transition:opacity 1.5s}
+  #intro .big{font-size:30px;letter-spacing:.35em;text-transform:uppercase;color:#e8dcc0}
+  #intro .q{max-width:560px;margin-top:18px;color:#8f897a;font-style:italic;line-height:1.6}
+  #intro .k{margin-top:22px;font-size:12px;color:#6b665a;letter-spacing:.1em}
+  #ledger{position:fixed;top:6vh;bottom:10vh;left:50%;transform:translateX(-50%);width:min(640px,90vw);overflow:auto;background:#0b0b0ff2;border:1px solid #3a3528;padding:28px 34px;display:none;line-height:1.6;font-size:14px;box-shadow:0 0 80px #000;box-sizing:border-box}
+  #ledger h2{font-weight:normal;letter-spacing:.25em;text-transform:uppercase;font-size:14px;color:#c9b27a;margin:0 0 4px}
+  #ledger h3{font-weight:normal;font-size:12px;letter-spacing:.2em;text-transform:uppercase;color:#8a7a55;margin:18px 0 6px}
+  #ledger table{border-collapse:collapse;width:100%;font-size:12px;font-family:ui-monospace,Consolas,monospace}
+  #ledger td{padding:2px 6px;border-bottom:1px solid #1c1b18;color:#b5ae9c}
+  #ledger .close{position:absolute;right:14px;top:10px;cursor:pointer;color:#776}
+  #drop{position:fixed;inset:12px;border:1px dashed #a08c5c;display:none;align-items:center;justify-content:center;font-size:20px;letter-spacing:.2em;color:#c9b27a;background:#05060acc}
+  #help{position:fixed;left:20px;top:70px;font-size:12px;color:#8a8577;line-height:1.7;display:none;background:#0a0b10dd;padding:10px 14px;border:1px solid #222}
+  #toast{position:fixed;left:50%;top:18px;transform:translateX(-50%);font-style:italic;color:#c9b27a;font-size:13px;opacity:0;transition:opacity .8s;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"><h1>The Witnessing</h1><div class="sub" id="state">a world made from time · press D for the demo, or drop a song</div></div>
+<div id="lenses"></div>
+<div id="intro"><div class="big">The Witnessing</div>
+<div class="q">Every sound is an act by a life. Every interval is a bridge between two lives. Every departure from home is a debt. Every rest is someone still in the room. And everything you witness here will be remembered the next time.</div>
+<div class="k">SPACE play · D demo · O open · 1–7 lenses · ← → seek · L ledger · H help</div></div>
+<div id="help">
+Lenses (click or 1–7, Shift+n to solo, A for all)<br>
+1 Ground: the world-physics that rhythm, pitch, and timbre lay down<br>
+2 Lives: five residents, one role each<br>
+3 Evidence: every onset is an act with an agent<br>
+4 Bridges: intervals light up between lives that move together<br>
+5 Debts: harmonic departures owed back to home<br>
+6 Silence: rests held as presence<br>
+7 Memory: the fossil of the last listening<br><br>
+Space play/pause · ←/→ seek 5 s · click the timeline to seek<br>
+D demo · O open file · L ledger · F forget the fossil · H help
+</div>
+<div id="bar">
+  <button id="bPlay">Play</button><button id="bDemo">Demo</button><button id="bOpen">Open…</button>
+  <span id="time">0:00 / 0:00</span><span id="title">—</span>
+  <input type="file" id="file" accept="audio/*" style="display:none">
+</div>
+<div id="ledger"></div>
+<div id="drop">LET IT IN</div>
+<div id="toast"></div>
+<script>
+'use strict';
+// ====================================================================
+// THE WITNESSING: one world, one population, one ledger, seven lenses.
+// Every layer reads the same per-frame analysis state (A). The lenses
+// change how deep you look into the scene, not what the scene is.
+// ====================================================================
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+function resize(){ DPR = Math.min(2, window.devicePixelRatio||1); W = innerWidth; H = innerHeight; cv.width = W*DPR; cv.height = H*DPR; g.setTransform(DPR,0,0,DPR,0,0); }
+addEventListener('resize', resize); resize();
+
+const $ = id => document.getElementById(id);
+const clamp = (x,a,b) => x<a?a:x>b?b:x, lerp = (a,b,t) => a+(b-a)*t;
+const NOTE = ['C','C♯','D','E♭','E','F','F♯','G','A♭','A','B♭','B'];
+const fmt = s => { s = Math.max(0,s|0); return (s/60|0)+':'+String(s%60).padStart(2,'0'); };
+function toast(msg){ const t=$('toast'); t.textContent=msg; t.style.opacity=1; clearTimeout(toast.h); toast.h=setTimeout(()=>t.style.opacity=0,2600); }
+function escapeHtml(s){ return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+// -------------------- LENSES (blendable: each fades toward on/off) --------------------
+const LENSES = [
+  {k:'ground',  n:'Ground'},
+  {k:'lives',   n:'Lives'},
+  {k:'evidence',n:'Evidence'},
+  {k:'bridges', n:'Bridges'},
+  {k:'debts',   n:'Debts'},
+  {k:'silence', n:'Silence'},
+  {k:'memory',  n:'Memory'}];
+LENSES.forEach((L,i)=>{ L.on = true; L.a = 0; const d=document.createElement('div'); d.className='lens on'; d.innerHTML='<b>'+(i+1)+'</b>'+L.n; d.onclick=e=>toggleLens(i,e.shiftKey); L.el=d; $('lenses').appendChild(d); });
+function toggleLens(i, solo){ if(solo) LENSES.forEach((L,j)=>L.on=(j===i)); else LENSES[i].on=!LENSES[i].on; LENSES.forEach(L=>L.el.classList.toggle('on',L.on)); }
+const LMAP = {}; LENSES.forEach(L=>LMAP[L.k]=L);
+const lens = k => LMAP[k].a;
+
+// -------------------- AUDIO --------------------
+let ac = null, analyser = null, gainNode = null, src = null;
+let buffer = null, songName = '', playing = false, startedAt = 0, offset = 0;
+function ensureAC(){
+  if(ac) return;
+  ac = new (window.AudioContext||window.webkitAudioContext)();
+  analyser = ac.createAnalyser(); analyser.fftSize = 4096; analyser.smoothingTimeConstant = 0.0;
+  gainNode = ac.createGain(); gainNode.connect(analyser); analyser.connect(ac.destination);
+  initAnalysis();
+}
+const now = () => playing ? (ac.currentTime - startedAt) : offset;
+function play(){
+  if(!buffer) return; ensureAC(); if(ac.state==='suspended') ac.resume();
+  if(offset >= buffer.duration-0.05) { offset = 0; beginListening(); }
+  src = ac.createBufferSource(); src.buffer = buffer; src.connect(gainNode);
+  const me = src;
+  src.onended = () => { if(me!==src) return; if(playing){ playing=false; offset=buffer.duration; finishListening(); updBtn(); } };
+  src.start(0, offset); startedAt = ac.currentTime - offset; playing = true; updBtn();
+  $('intro').style.opacity = 0;
+}
+function pause(){ if(!playing) return; offset = now(); playing = false; const s=src; src=null; try{s.stop()}catch(e){} updBtn(); }
+function seek(t){ if(!buffer) return; const was = playing; if(was) pause(); offset = clamp(t,0,buffer.duration-0.01); W_.ground.length=0; if(was) play(); }
+function updBtn(){ $('bPlay').textContent = playing ? 'Pause' : 'Play'; }
+function loadBuffer(buf, name){
+  if(playing) pause(); buffer = buf; songName = name; offset = 0; $('title').textContent = name;
+  beginListening(); play();
+}
+async function loadFile(f){
+  ensureAC(); $('state').textContent = 'decoding '+f.name+'…';
+  try { const ab = await f.arrayBuffer(); const b = await ac.decodeAudioData(ab); loadBuffer(b, f.name.replace(/\.[^.]+$/,'')); }
+  catch(e){ $('state').textContent = 'could not decode that file: '+(e&&e.message||e); }
+}
+
+// -------------------- DEMO PIECE (synthesized, ~60 s) --------------------
+// 96 bpm, 24 bars of 2.5 s. Home is I–vi–IV–V in C. A six-note motif recurs and varies
+// (plain, transposed, inverted under tension, augmented, cut short at the end). Bars 12–14
+// climb into dissonance (D♭ cluster, dim7, G7♭9) and resolve home on bar 15. Bar 16 is
+// total silence. Then the return.
+async function makeDemo(){
+  ensureAC(); $('state').textContent = 'composing the demo…';
+  const SR = 44100, DUR = 61, oc = new OfflineAudioContext(2, SR*DUR, SR);
+  const master = oc.createGain(); master.gain.value = 0.55;
+  const comp = oc.createDynamicsCompressor(); master.connect(comp); comp.connect(oc.destination);
+  const verb = oc.createConvolver();
+  { const n=SR*2.2|0, ir=oc.createBuffer(2,n,SR); for(let c=0;c<2;c++){const d=ir.getChannelData(c); for(let i=0;i<n;i++) d[i]=(Math.random()*2-1)*Math.pow(1-i/n,3);} verb.buffer=ir; }
+  const wet = oc.createGain(); wet.gain.value = 0.22; verb.connect(wet); wet.connect(master);
+  const mf = m => 440*Math.pow(2,(m-69)/12);
+  const noiseBuf = oc.createBuffer(1, SR, SR); { const d=noiseBuf.getChannelData(0); for(let i=0;i<SR;i++) d[i]=Math.random()*2-1; }
+  function tone(m,t,d,type,v,pan,cut){
+    const o=oc.createOscillator(), e=oc.createGain(), f=oc.createBiquadFilter(), p=oc.createStereoPanner();
+    o.type=type; o.frequency.value=mf(m); f.type='lowpass'; f.frequency.value=cut||4000; p.pan.value=pan||0;
+    e.gain.setValueAtTime(0,t); e.gain.linearRampToValueAtTime(v,t+0.012); e.gain.setTargetAtTime(v*0.6,t+0.02,d*0.3); e.gain.setTargetAtTime(0,t+d,0.08);
+    o.connect(f); f.connect(e); e.connect(p); p.connect(master); p.connect(verb); o.start(t); o.stop(t+d+0.6);
+  }
+  function pad(ms,t,d,v){ ms.forEach((m,i)=>{ tone(m,t,d,'sawtooth',v,(i-1.5)*0.3,1400); tone(m+0.07,t,d,'triangle',v*0.8,-(i-1.5)*0.3,2500); }); }
+  function kick(t){ const o=oc.createOscillator(), e=oc.createGain(); o.frequency.setValueAtTime(140,t); o.frequency.exponentialRampToValueAtTime(42,t+0.12); e.gain.setValueAtTime(0.9,t); e.gain.exponentialRampToValueAtTime(0.001,t+0.35); o.connect(e); e.connect(master); o.start(t); o.stop(t+0.4); }
+  function noise(t,d,v,ftype,freq){ const s=oc.createBufferSource(); s.buffer=noiseBuf; const f=oc.createBiquadFilter(); f.type=ftype; f.frequency.value=freq; const e=oc.createGain(); e.gain.setValueAtTime(v,t); e.gain.exponentialRampToValueAtTime(0.001,t+d); s.connect(f); f.connect(e); e.connect(master); s.start(t, Math.random()*0.5); s.stop(t+d+0.05); }
+  const B = 2.5, b = B/4;
+  const C=[36,[60,64,67,72]], Am=[33,[57,60,64,69]], Fm=[29,[57,60,65,69]], G=[31,[55,59,62,67]];
+  const X1=[37,[61,65,67,71]], X2=[34,[58,61,64,67]], X3=[31,[56,59,62,65,68]];
+  const prog=[C,Am,Fm,G, C,Am,Fm,G, C,Am,Fm,G, X1,X2,X3, C, null, C,Am,Fm,G, C,Fm,C];
+  const motif=[[0,0,0.5],[0.5,4,0.5],[1,7,0.5],[1.5,5,1],[2.5,4,0.5],[3,2,1]]; // beat, scale step, beats
+  const scale=[0,2,4,5,7,9,11];
+  const deg = (root,step)=>{ const o=Math.floor(step/7), s=((step%7)+7)%7; return root+scale[s]+12*o; };
+  prog.forEach((ch,bar)=>{
+    const t0 = bar*B + 0.3; if(!ch) return;                     // bar 16: the silence
+    const tense = bar>=12 && bar<=14, last = bar===prog.length-1;
+    pad(ch[1], t0, last?B*1.6:B*0.97, tense?0.05+0.015*(bar-12):0.045);
+    const bl = ch[0];                                             // the Walker
+    if(bar<2) tone(bl,t0,B*0.9,'triangle',0.35,0,600);
+    else [0,1,2,3].forEach(k=>tone(bl+(k===3&&!tense?7:0)+(tense&&k%2?1:0),t0+k*b,b*0.85,'triangle',0.32,0,700));
+    if(bar>=4 && !last){                                          // the Knocker
+      [0,2].forEach(k=>kick(t0+k*b)); if(!tense) kick(t0+2.5*b);
+      [1,3].forEach(k=>noise(t0+k*b,0.18,0.5,'bandpass',1800));
+      for(let k=0;k<8;k++) noise(t0+k*b/2,0.04,tense?0.25:0.14,'highpass',7000);
+      if(tense) for(let k=0;k<16;k++) noise(t0+k*b/4,0.03,0.08+0.01*k,'highpass',9000);
+    }
+    let v = -1;                                                   // the Speaker's motif
+    if(bar===2||bar===6) v=0; else if(bar===8||bar===10) v=1; else if(bar===13) v=2; else if(bar===17||bar===21) v=3; else if(bar===23) v=4;
+    if(v>=0){
+      motif.forEach(([bt,st,dur],i)=>{
+        let root = 72, step = st, tt = t0+bt*b, dd = dur*b;
+        if(v===1){ step = st+2; }
+        if(v===2){ root = 73; step = -st; }
+        if(v===3){ step = st + (i%2); dd*=1.2; }
+        if(v===4){ tt = t0 + bt*b*0.5; if(i>3) return; }
+        let m = deg(root, step); if(v===2) m += (i%2?1:0);
+        tone(m, tt, dd, 'square', 0.07, 0.25, 3200); tone(m+12, tt, dd*0.6, 'sine', 0.05, -0.2);
+      });
+      if(v===4) tone(72,t0+2*b,B*1.4,'sine',0.12,0);
+    }
+  });
+  const buf = await oc.startRendering();
+  loadBuffer(buf, 'Demo: A Small Life in C (synthesized)');
+}
+
+// -------------------- ANALYSIS --------------------
+let F = null, prevMag = null, mag = null, binHz = 0;
+const BANDS = [[25,140],[140,450],[450,2200],[2200,9000]];
+const A = { rms:0, bands:[0,0,0,0], flux:0, onset:false, bandOn:[0,0,0,0], centroid:0, chroma:new Float32Array(12), pitch:0, pitchHz:0,
+  key:0, minor:false, tension:0, consonance:0.5, silent:false, silentFor:0 };
+const stat = { fluxM:0, fluxV:1, bfM:[0,0,0,0], bfV:[1,1,1,1], bandMax:[1e-6,1e-6,1e-6,1e-6], rmsMax:1e-6, keyChroma:new Float32Array(12), lastOn:0, lastBandOn:[0,0,0,0] };
+function initAnalysis(){ F = new Float32Array(analyser.frequencyBinCount); mag = new Float32Array(F.length); prevMag = new Float32Array(F.length); binHz = ac.sampleRate/analyser.fftSize; }
+const KMAJ=[6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88], KMIN=[6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17];
+function corr(prof, ch, rot){ let mx=0,my=0; for(let i=0;i<12;i++){mx+=prof[i];my+=ch[(i+rot)%12];} mx/=12;my/=12; let s=0,sx=0,sy=0; for(let i=0;i<12;i++){const a=prof[i]-mx,b=ch[(i+rot)%12]-my; s+=a*b;sx+=a*a;sy+=b*b;} return s/Math.sqrt(sx*sy+1e-12); }
+const CONS = [1,0.1,0.35,0.7,0.75,0.85,0.05];                    // interval class 0..6 → consonance
+function analyse(dt){
+  analyser.getFloatFrequencyData(F);
+  const tmp = prevMag; prevMag = mag; mag = tmp;
+  let flux=0, cNum=0, cDen=0, peak=0, peakBin=0, total=0;
+  const bands=[0,0,0,0], bfl=[0,0,0,0], ch = new Float32Array(12);
+  for(let i=1;i<F.length;i++){
+    const hz = i*binHz; const m = F[i] > -140 ? Math.pow(10, F[i]/20) : 0; mag[i] = m; total += m*m;
+    const d = m - prevMag[i]; if(d>0) flux += d;
+    cNum += hz*m; cDen += m;
+    for(let k=0;k<4;k++) if(hz>=BANDS[k][0] && hz<BANDS[k][1]){ bands[k]+=m*m; if(d>0) bfl[k]+=d; }
+    if(hz>55 && hz<4200){ const p = 12*Math.log2(hz/440)+69; ch[((Math.round(p)%12)+12)%12] += m; if(hz<1800 && m>peak){peak=m;peakBin=i;} }
+  }
+  A.rms = Math.sqrt(total/F.length);
+  stat.rmsMax = Math.max(stat.rmsMax*0.9995, A.rms);
+  for(let k=0;k<4;k++){ const e=Math.sqrt(bands[k]); stat.bandMax[k]=Math.max(stat.bandMax[k]*0.999, e); A.bands[k]=lerp(A.bands[k], e/stat.bandMax[k], 0.45); }
+  A.centroid = cDen>0 ? cNum/cDen : 0;
+  let cm=0; for(let i=0;i<12;i++) cm=Math.max(cm,ch[i]);
+  for(let i=0;i<12;i++) A.chroma[i]=lerp(A.chroma[i], cm>0?ch[i]/cm:0, 0.3);
+  if(peakBin>1 && peakBin<mag.length-1){ const a=mag[peakBin-1],bb=mag[peakBin],c=mag[peakBin+1]; const den=(a-2*bb+c)||1; const off=clamp(0.5*(a-c)/den,-0.5,0.5); A.pitchHz=(peakBin+off)*binHz; A.pitch=12*Math.log2(A.pitchHz/440)+69; }
+  const t = now();
+  stat.fluxM = lerp(stat.fluxM, flux, 0.05); stat.fluxV = lerp(stat.fluxV, (flux-stat.fluxM)**2, 0.05);
+  A.flux = flux; A.onset = flux > stat.fluxM + 1.6*Math.sqrt(stat.fluxV) && flux > 1e-3 && t-stat.lastOn > 0.09;
+  if(A.onset) stat.lastOn = t;
+  for(let k=0;k<4;k++){
+    stat.bfM[k]=lerp(stat.bfM[k],bfl[k],0.06); stat.bfV[k]=lerp(stat.bfV[k],(bfl[k]-stat.bfM[k])**2,0.06);
+    A.bandOn[k] = (bfl[k] > stat.bfM[k]+1.8*Math.sqrt(stat.bfV[k]) && bfl[k]>1e-4 && t-stat.lastBandOn[k]>0.12) ? 1 : 0;
+    if(A.bandOn[k]) stat.lastBandOn[k]=t;
+  }
+  const quiet = A.rms < Math.max(2e-5, stat.rmsMax*0.04);
+  A.silentFor = quiet ? A.silentFor+dt : 0; A.silent = A.silentFor > 0.35;
+  if(!quiet){ for(let i=0;i<12;i++) stat.keyChroma[i] = stat.keyChroma[i]*0.997 + A.chroma[i]*0.18*dt; }
+  let best=-2; for(let r=0;r<12;r++){ const a=corr(KMAJ,stat.keyChroma,r), b=corr(KMIN,stat.keyChroma,r); if(a>best){best=a;A.key=r;A.minor=false;} if(b>best){best=b;A.minor=true;A.key=r;} }
+  const home = corr(A.minor?KMIN:KMAJ, A.chroma, A.key);
+  const o = Array.from(A.chroma).map((v,i)=>[v,i]).sort((x,y)=>y[0]-x[0]);
+  let diss = 0; for(let i=0;i<3;i++) for(let j=i+1;j<4;j++){ let iv=((o[j][1]-o[i][1])%12+12)%12; if(iv>6) iv=12-iv; diss += (1-CONS[iv])*o[i][0]*o[j][0]; }
+  A.consonance = clamp(1 - diss/3, 0, 1);
+  const tgt = quiet ? A.tension*0.98 : clamp(0.55*(1-home)/1.2 + 0.6*(1-A.consonance), 0, 1);
+  A.tension = lerp(A.tension, tgt, 0.06);
+}
+
+// -------------------- THE WORLD STATE --------------------
+const LIFE_DEF = [
+  {name:'the Walker',  role:'paces the ground',       hue:28,  band:0, acts:['steps','plants a foot','strides','stamps']},
+  {name:'the Breath',  role:'holds the air',          hue:200, band:1, acts:['inhales','swells','sighs','leans']},
+  {name:'the Speaker', role:'carries the line',       hue:45,  band:2, acts:['calls','answers','insists','sings']},
+  {name:'the Flicker', role:'lights the edges',       hue:170, band:3, acts:['glints','scatters','shivers','sparks']},
+  {name:'the Knocker', role:'keeps the door of time', hue:350, band:-1, acts:['knocks','strikes','marks','splits']}];
+const W_ = { lives:[], ground:[], marks:[], debts:[], bridges:[], log:[], ripples:[], fossil:null, listen:null, silences:[], curSilence:null, recog:0 };
+function makeLives(seed){
+  W_.lives = LIFE_DEF.map((d,i)=>{
+    const s = seed && seed.lives && seed.lives[i];
+    return {...d, i, x:(i+1)/(LIFE_DEF.length+1), y:0.55, vx:0, vy:0, e:0, pulse:0, trail:[], count:0, energySum:0, lastAct:'', lastActT:-9,
+      drift: s ? s.drift : (Math.random()*2-1)*0.02, home: s ? s.home : 0.42+0.12*Math.sin(i*2.1) };
+  });
+}
+const fossilKey = () => 'witnessing.fossil.'+songName+'|'+(buffer?buffer.duration.toFixed(1):'');
+function beginListening(){
+  let fossil=null; try{ fossil = JSON.parse(localStorage.getItem(fossilKey())||'null'); }catch(e){}
+  W_.fossil = fossil; makeLives(fossil);
+  W_.ground.length=0; W_.marks.length=0; W_.debts.length=0; W_.log.length=0; W_.silences.length=0; W_.curSilence=null; W_.recog=0;
+  stat.keyChroma.fill(0); stat.rmsMax=1e-6; stat.bandMax.fill(1e-6);
+  // a remembered song starts with its home already half-known
+  if(fossil && fossil.chroma){ const m=Math.max(...fossil.chroma)||1; for(let i=0;i<12;i++) stat.keyChroma[i]=fossil.chroma[i]/m*0.5; }
+  W_.listen = { acts:[0,0,0,0,0], paths:LIFE_DEF.map(()=>new Array(160).fill(null)), chroma:new Float32Array(12), debtsOpened:[], debtsPaid:0, onsets:0, maxTension:0, maxTensionT:0, bridgeTime:new Float32Array(10), keyVotes:new Float32Array(24) };
+  $('ledger').style.display='none';
+  $('state').textContent = fossil ? ('you have witnessed this '+fossil.listens+' time'+(fossil.listens>1?'s':'')+' before · the lives remember') : 'a first listening · nothing yet remembered';
+  if(fossil) toast('fossil found · listening '+(fossil.listens+1));
+}
+
+// -------------------- SIMULATION --------------------
+function act(life, t, force){
+  const verb = life.acts[(life.count + (force>0.7?3:force>0.45?2:0)) % life.acts.length];
+  life.count++; life.lastAct = verb; life.lastActT = t; life.pulse = 1;
+  W_.listen.acts[life.i]++;
+  const consequence = A.tension>0.5 ? 'deepens the debt' : A.silentFor>0 ? 'breaks the silence' : force>0.7 ? 'shakes the ground' : W_.debts.some(d=>!d.paid) ? 'pulls toward home' : 'keeps the world going';
+  W_.marks.push({x:life.x, y:life.y, t, life:life.i, force, age:0});
+  if(W_.marks.length>400) W_.marks.shift();
+  W_.log.push({t, who:life.name, verb, force, consequence});
+  if(W_.log.length>3000) W_.log.shift();
+}
+let lastDebtT = -9, tensionHigh = 0, tensionLow = 0;
+function step(dt){
+  const t = now(), L = W_.listen;
+  W_.lives.forEach(life=>{
+    const e = life.band>=0 ? A.bands[life.band] : clamp(A.flux/(stat.fluxM*3+1e-6),0,1.5)*0.6;
+    life.e = lerp(life.e, e, 0.25); if(playing) life.energySum += life.e*dt;
+    const targetY = 0.8 - life.home*0.5 - life.e*0.32 - (life.band===2 && A.pitch ? clamp((A.pitch-60)/48,-0.3,0.3)*0.25 : 0);
+    life.vy += (targetY - life.y)*dt*6; life.vy *= 0.88; life.y += life.vy*dt;
+    const tx = (life.i+1)/(LIFE_DEF.length+1) + Math.sin(t*0.13+life.i)*0.04 + life.drift*Math.sin(t*0.05);
+    life.vx += (tx - life.x)*dt*3; life.vx *= 0.9; life.x += life.vx*dt;
+    life.pulse *= Math.pow(0.02, dt);
+    const fired = life.band>=0 ? A.bandOn[life.band] : A.onset;
+    if(playing && fired) act(life, t, clamp(life.e,0,1));
+    if(playing){ life.trail.push([life.x,life.y]); if(life.trail.length>90) life.trail.shift(); }
+    if(playing && buffer){ const slot = Math.floor(t/buffer.duration*160); if(slot>=0&&slot<160) L.paths[life.i][slot] = +life.y.toFixed(3); }
+  });
+  if(!playing) return;
+  if(A.onset){ L.onsets++; W_.ground.push({h:0.4+0.6*clamp(A.rms/stat.rmsMax,0,1), hue:A.centroid, age:0}); W_.ripples.push({r:0,a:1}); }
+  for(let i=0;i<12;i++) L.chroma[i]+=A.chroma[i]*dt;
+  if(!A.silent) L.keyVotes[A.key + (A.minor?12:0)] += dt;
+  if(A.tension > L.maxTension){ L.maxTension=A.tension; L.maxTensionT=t; }
+  // bridges: lives that co-move
+  W_.bridges.length = 0; let bi=0;
+  for(let i=0;i<5;i++) for(let j=i+1;j<5;j++,bi++){
+    const a=W_.lives[i], b=W_.lives[j]; const s = Math.min(a.e,b.e) * (1 - Math.abs(a.e-b.e)) + 0.5*Math.min(a.pulse,b.pulse);
+    if(s>0.22){ W_.bridges.push({a,b,s}); L.bridgeTime[bi]+=dt; }
+  }
+  // debts: a sustained departure opens one; a sustained return pays them all
+  tensionHigh = A.tension>0.42 ? tensionHigh+dt : 0;
+  tensionLow  = A.tension<0.3 && !A.silent ? tensionLow+dt : 0;
+  const open = W_.debts.filter(d=>!d.paid);
+  if(tensionHigh>0.35 && open.length<7 && t-lastDebtT>1.2){
+    lastDebtT=t; const debtor = W_.lives.slice().sort((x,y)=>y.e-x.e)[0];
+    W_.debts.push({t, debtor, amount:A.tension, paid:false, sway:Math.random()*6});
+    L.debtsOpened.push(+t.toFixed(2));
+    W_.log.push({t, who:debtor.name, verb:'borrows', force:A.tension, consequence:'opens a debt away from '+NOTE[A.key]});
+  }
+  open.forEach(d=>{ d.amount = Math.max(d.amount, A.tension); });
+  if(tensionLow>0.4 && open.length){
+    open.forEach(d=>{ d.paid=true; d.paidAge=0; }); L.debtsPaid+=open.length;
+    W_.log.push({t, who:'the world', verb:'returns home', force:1, consequence:open.length+' debt'+(open.length>1?'s':'')+' paid in '+NOTE[A.key]});
+    toast(open.length+' debt'+(open.length>1?'s':'')+' paid · home is '+NOTE[A.key]+(A.minor?' minor':' major'));
+  }
+  // silences become events
+  if(A.silent && !W_.curSilence && t>0.8 && t<buffer.duration-1.5){ W_.curSilence={t:t-A.silentFor, d:A.silentFor}; }
+  if(W_.curSilence){
+    if(A.silent) W_.curSilence.d = t-W_.curSilence.t;
+    else { if(W_.curSilence.d>0.4){ W_.silences.push(W_.curSilence); W_.log.push({t:W_.curSilence.t, who:'everyone', verb:'holds still', force:0, consequence:W_.curSilence.d.toFixed(1)+' s of presence'}); } W_.curSilence=null; }
+  }
+  // recognition: does this listening walk where the last one walked?
+  if(W_.fossil && W_.fossil.paths){ const slot=Math.floor(t/buffer.duration*160); let err=0,n=0;
+    W_.lives.forEach((l,i)=>{ const v=W_.fossil.paths[i]&&W_.fossil.paths[i][slot]; if(v!=null){err+=Math.abs(v-l.y);n++;} });
+    if(n) W_.recog = lerp(W_.recog, clamp(1-err/n*6,0,1), 0.02); }
+}
+
+// -------------------- RENDER --------------------
+let lastFrame = performance.now();
+function hsl(h,s,l,a){ return 'hsla('+h+','+s+'%,'+l+'%,'+(a===undefined?1:a)+')'; }
+function render(){
+  const tnow = performance.now(), dt = Math.min(0.05,(tnow-lastFrame)/1000); lastFrame = tnow;
+  LENSES.forEach(L=>{ L.a = lerp(L.a, L.on?1:0, 1-Math.pow(0.02,dt)); });
+  if(ac && analyser && playing) analyse(dt); else { A.onset=false; A.bandOn=[0,0,0,0]; A.bands=A.bands.map(v=>v*0.95); A.tension*=0.995; A.silentFor=0; A.silent=false; }
+  if(W_.listen) step(dt);
+  const t = buffer ? now() : tnow/1000;
+
+  // ---- SKY: centroid sets temperature, rms sets light, tension bruises it violet
+  const cn = clamp(Math.log2((A.centroid||200)/200)/5,0,1), lum = clamp(A.rms/(stat.rmsMax||1),0,1);
+  const ga = lens('ground');
+  const skyH = lerp(28, 215, cn), skyH2 = lerp(skyH, 285, A.tension);
+  const grd = g.createLinearGradient(0,0,0,H);
+  grd.addColorStop(0, hsl(skyH2|0, 35, 3+ga*(4+lum*6)));
+  grd.addColorStop(0.65, hsl(skyH|0, 30, 2+ga*(3+lum*4)));
+  grd.addColorStop(1, hsl(skyH|0, 20, 2));
+  g.fillStyle = grd; g.fillRect(0,0,W,H);
+
+  const horizon = H*(0.74 - ga*0.06*clamp((A.pitch-48)/36,0,1));
+  // ---- LAYER 1: GROUND made of beats; harmony as the far mountain range
+  if(ga>0.01){
+    const speed = 60;
+    for(let i=W_.ground.length-1;i>=0;i--){ const s=W_.ground[i]; if(playing) s.age+=dt; const x = W - 40 - s.age*speed; if(x<-10){W_.ground.splice(i,1);continue;}
+      const hh = s.h*40*(1+2*Math.exp(-s.age*4)); const hue = lerp(28,200,clamp(Math.log2((s.hue||200)/200)/5,0,1))|0;
+      g.fillStyle = hsl(hue, 40, 20+30*Math.exp(-s.age*2), 0.5*ga); g.fillRect(x, horizon-hh, 2, hh);
+      g.fillStyle = hsl(hue,30,10,0.35*ga); g.fillRect(x, horizon, 2, (H-horizon)*s.h*0.4); }
+    g.strokeStyle = hsl(skyH|0,30,35,0.5*ga); g.lineWidth = 1; g.beginPath(); g.moveTo(0,horizon); g.lineTo(W,horizon); g.stroke();
+    W_.ripples.forEach(r=>{ r.r+=dt*260; r.a*=Math.pow(0.15,dt); g.strokeStyle=hsl(skyH|0,40,60,r.a*0.25*ga); g.beginPath(); g.ellipse(W/2,horizon,r.r,r.r*0.12,0,0,Math.PI*2); g.stroke(); });
+    W_.ripples = W_.ripples.filter(r=>r.a>0.02);
+    g.beginPath(); g.moveTo(0,horizon);
+    for(let i=0;i<=24;i++){ const c=A.chroma[i%12]; g.lineTo(i/24*W, horizon - 12 - c*70*ga); }
+    g.lineTo(W,horizon); g.closePath(); g.fillStyle = hsl(skyH|0, 25, 8, 0.6*ga); g.fill();
+  }
+  const PX = l => l.x*W, PY = l => l.y*horizon;
+
+  // ---- LAYER 7: MEMORY: ghost paths of the last listening
+  const ma = lens('memory');
+  if(ma>0.01 && W_.fossil && W_.fossil.paths && buffer){
+    const slot = t/buffer.duration*160;
+    W_.fossil.paths.forEach((p,i)=>{ const life=W_.lives[i]; if(!life||!p) return;
+      g.strokeStyle = hsl(life.hue, 30, 60, 0.22*ma); g.setLineDash([2,5]); g.beginPath(); let started=false;
+      for(let k=Math.max(0,Math.floor(slot)-10);k<Math.min(160,slot+20);k++){ if(p[k]==null) continue; const x = life.x*W + (k-slot)*14, y = p[k]*horizon; if(!started){g.moveTo(x,y);started=true;} else g.lineTo(x,y); }
+      g.stroke(); g.setLineDash([]);
+      const v = p[Math.floor(slot)]; if(v!=null){ g.strokeStyle = hsl(life.hue,30,70,0.35*ma); g.beginPath(); g.arc(life.x*W, v*horizon, 14, 0, Math.PI*2); g.stroke(); }
+    });
+    g.fillStyle = hsl(45,30,70,0.5*ma); g.font='italic 12px Georgia'; g.textAlign='left';
+    g.fillText('fossil · listening '+(W_.fossil.listens+1)+' · recognition '+Math.round(W_.recog*100)+'%', 20, H-74);
+  }
+
+  // ---- LAYER 5: DEBTS: threads from debtor to the tonic star
+  const da = lens('debts');
+  const homeX = W/2, homeY = Math.max(70, horizon*0.14);
+  if(da>0.01 && W_.listen){
+    const kh = A.key*30;
+    const sr = 4+6*(1-A.tension); const sg=g.createRadialGradient(homeX,homeY,0,homeX,homeY,sr*4); sg.addColorStop(0,hsl(kh,50,80,0.8*da)); sg.addColorStop(1,hsl(kh,50,50,0));
+    g.fillStyle=sg; g.beginPath(); g.arc(homeX,homeY,sr*4,0,Math.PI*2); g.fill();
+    g.font='12px Georgia'; g.textAlign='center'; g.fillStyle=hsl(kh,30,70,0.6*da); g.fillText('home · '+NOTE[A.key]+(A.minor?' minor':' major'),homeX,homeY-18);
+    W_.debts.forEach(d=>{
+      if(d.paid){ d.paidAge+=dt; if(d.paidAge>2.5) return; }
+      const lx = PX(d.debtor), ly = PY(d.debtor); const k = d.paid ? 1-d.paidAge/2.5 : 1;
+      const slack = d.paid ? 60*d.paidAge : 40*(1-A.tension) + 4*Math.sin(t*3+d.sway);
+      g.strokeStyle = d.paid ? hsl(45,80,70,k*0.9*da) : hsl(285,60,55+20*A.tension,0.75*da); g.lineWidth = d.paid?2:1+2*d.amount;
+      g.beginPath(); g.moveTo(lx,ly); g.quadraticCurveTo((lx+homeX)/2 + slack, (ly+homeY)/2 + slack, homeX, homeY); g.stroke();
+      if(d.paid){ g.fillStyle=hsl(45,80,75,k*da); g.font='italic 12px Georgia'; g.fillText('paid', (lx+homeX)/2, (ly+homeY)/2 - 20*d.paidAge); }
+    });
+    W_.debts = W_.debts.filter(d=>!d.paid || d.paidAge<=2.5);
+    g.fillStyle = hsl(285,40,40,0.3*da); g.fillRect(W/2-80, homeY+14, 160, 2);
+    g.fillStyle = hsl(lerp(45,285,A.tension)|0,60,60,0.8*da); g.fillRect(W/2-80, homeY+14, 160*A.tension, 2);
+  }
+
+  // ---- LAYER 4: BRIDGES: the interstice between lives, lit by the interval of the moment
+  const ba = lens('bridges');
+  if(ba>0.01){
+    const hue = lerp(285, 45, A.consonance)|0;
+    W_.bridges.forEach(({a,b,s})=>{
+      const ax=PX(a),ay=PY(a),bx=PX(b),by=PY(b), mx=(ax+bx)/2, my=Math.min(ay,by)-40-60*s;
+      g.strokeStyle = hsl(hue,60,60,clamp(s,0,1)*0.55*ba); g.lineWidth = 1+3*s;
+      g.beginPath(); g.moveTo(ax,ay); g.quadraticCurveTo(mx,my,bx,by); g.stroke();
+      const sx = lerp(lerp(ax,mx,0.5),lerp(mx,bx,0.5),0.5), sy = lerp(lerp(ay,my,0.5),lerp(my,by,0.5),0.5);
+      const r = 6+18*s; const rg=g.createRadialGradient(sx,sy,0,sx,sy,r); rg.addColorStop(0,hsl(hue,70,75,clamp(0.5*ba*s,0,1))); rg.addColorStop(1,hsl(hue,70,50,0));
+      g.fillStyle=rg; g.beginPath(); g.arc(sx,sy,r,0,Math.PI*2); g.fill();
+    });
+  }
+
+  // ---- LAYER 3: EVIDENCE: spoor below the horizon, act labels, running log
+  const ea = lens('evidence');
+  if(ea>0.01){
+    W_.marks.forEach(m=>{ if(playing) m.age+=dt; const life=W_.lives[m.life]; if(!life) return; const x = m.x*W - m.age*24, y = horizon + 10 + m.life*9 + m.age*2;
+      if(x<0) return; g.fillStyle = hsl(life.hue,50,60,Math.max(0,0.7-m.age*0.03)*ea); g.fillRect(x,y,1.5+m.force*3,1.5); });
+    W_.marks = W_.marks.filter(m=>m.age<25);
+    g.font='italic 12px Georgia'; g.textAlign='center';
+    W_.lives.forEach(l=>{ const age = t-l.lastActT; if(age<0||age>1.4) return; g.fillStyle = hsl(l.hue,40,75,(1-age/1.4)*ea); g.fillText(l.name.replace('the ','')+' '+l.lastAct, PX(l), PY(l)-38-age*20); });
+    g.textAlign='left'; g.font='11px Consolas,monospace';
+    W_.log.slice(-6).forEach((e,i)=>{ g.fillStyle = 'rgba(200,190,160,'+((0.15+0.1*i)*ea)+')'; g.fillText(fmt(e.t)+'  '+e.who+' '+e.verb+' → '+e.consequence, 20, 112+i*15); });
+  }
+
+  // ---- LAYER 2: LIVES, and LAYER 6: SILENCE as their held shape
+  const la = lens('lives'), sa = lens('silence');
+  const silentNow = A.silent && W_.listen && playing;
+  W_.lives.forEach(l=>{
+    const x=PX(l), y=PY(l), r = 9 + l.e*26 + l.pulse*10;
+    if(la>0.01){
+      g.strokeStyle = hsl(l.hue,50,55,0.18*la); g.lineWidth=1; g.beginPath();
+      l.trail.forEach(([tx,ty],k)=>{ const px = tx*W - (l.trail.length-k)*2.2, py = ty*horizon; if(k) g.lineTo(px,py); else g.moveTo(px,py); }); g.stroke();
+      const rg = g.createRadialGradient(x,y,0,x,y,r*2.4); rg.addColorStop(0,hsl(l.hue,70,70,clamp((0.25+0.6*l.e)*la,0,1))); rg.addColorStop(0.35,hsl(l.hue,60,45,clamp(0.25*la*(0.3+l.e),0,1))); rg.addColorStop(1,hsl(l.hue,60,30,0));
+      g.fillStyle=rg; g.beginPath(); g.arc(x,y,r*2.4,0,Math.PI*2); g.fill();
+      const limbs = 5 + l.i; g.strokeStyle = hsl(l.hue,60,75,clamp(0.5*la*(0.2+l.e),0,1)); g.lineWidth = 1;
+      for(let k=0;k<limbs;k++){ const ang = k/limbs*Math.PI*2 + t*(0.2+0.1*l.i) + l.pulse; const len = r*(1+0.6*l.pulse+0.3*Math.sin(t*2+k));
+        g.beginPath(); g.moveTo(x+Math.cos(ang)*r*0.4,y+Math.sin(ang)*r*0.4); g.lineTo(x+Math.cos(ang)*len,y+Math.sin(ang)*len); g.stroke(); }
+      g.fillStyle = hsl(l.hue,30,80,0.55*la); g.font='11px Georgia'; g.textAlign='center';
+      g.fillText(l.name, x, y+r+22); g.fillStyle=hsl(l.hue,20,55,0.35*la); g.font='italic 10px Georgia'; g.fillText(l.role, x, y+r+35);
+    }
+    if(sa>0.01 && silentNow){
+      const br = 22 + 4*Math.sin(t*1.6 + l.i);
+      g.strokeStyle = hsl(l.hue,30,80,0.55*sa*clamp(A.silentFor,0,1)); g.lineWidth=1; g.setLineDash([3,4]);
+      g.beginPath(); g.arc(x,y,br,0,Math.PI*2); g.stroke(); g.setLineDash([]);
+    }
+  });
+  if(sa>0.01 && silentNow){
+    g.fillStyle = 'rgba(230,220,190,'+(0.6*sa*clamp(A.silentFor-0.3,0,1))+')'; g.font='italic 18px Georgia'; g.textAlign='center';
+    g.fillText('everyone is still here', W/2, horizon*0.5);
+    g.font='italic 12px Georgia'; g.fillText('held for '+A.silentFor.toFixed(1)+' s', W/2, horizon*0.5+22);
+  }
+
+  // ---- TIMELINE: this listening (debts above, silences below) and the fossil beneath
+  if(buffer){
+    const ty = H-62, tw = W-40, tx = 20, dur = buffer.duration;
+    g.fillStyle='rgba(255,255,255,0.06)'; g.fillRect(tx,ty,tw,2);
+    g.fillStyle='rgba(201,178,122,0.8)'; g.fillRect(tx,ty,tw*clamp(t/dur,0,1),2);
+    if(W_.listen) W_.listen.debtsOpened.forEach(x=>{ g.fillStyle=hsl(285,60,65,0.8); g.fillRect(tx+tw*x/dur-1,ty-6,2,5); });
+    W_.silences.forEach(s=>{ g.fillStyle='rgba(220,220,240,0.5)'; g.fillRect(tx+tw*s.t/dur,ty+4,Math.max(2,tw*s.d/dur),2); });
+    if(W_.fossil && ma>0.01){
+      (W_.fossil.debts||[]).forEach(d=>{ g.fillStyle=hsl(285,30,50,0.5*ma); g.fillRect(tx+tw*d/dur-1,ty+8,2,4); });
+      (W_.fossil.silences||[]).forEach(s=>{ g.fillStyle='rgba(180,180,200,'+(0.3*ma)+')'; g.fillRect(tx+tw*s[0]/dur,ty+13,Math.max(2,tw*s[1]/dur),1); }); }
+    $('time').textContent = fmt(t)+' / '+fmt(dur);
+  }
+  // chroma wheel: the harmonic weather, with the dominant pitch beneath
+  { const cx=W-60, cy=H-140, R=34; g.lineWidth=1.5;
+    for(let i=0;i<12;i++){ const a=i/12*Math.PI*2-Math.PI/2, v=A.chroma[i]; g.strokeStyle=hsl(i*30,50,60,0.15+0.7*v); g.beginPath(); g.moveTo(cx+Math.cos(a)*10,cy+Math.sin(a)*10); g.lineTo(cx+Math.cos(a)*(10+R*v),cy+Math.sin(a)*(10+R*v)); g.stroke(); }
+    g.fillStyle='rgba(200,190,160,0.5)'; g.font='10px Georgia'; g.textAlign='center';
+    if(A.pitchHz && playing) g.fillText(NOTE[((Math.round(A.pitch)%12)+12)%12]+' · '+Math.round(A.pitchHz)+' Hz', cx, cy+R+20); }
+  requestAnimationFrame(render);
+}
+requestAnimationFrame(render);
+
+// -------------------- MEMORY (fossil) + LEDGER (liner note) --------------------
+function snapshot(){
+  const L = W_.listen; let kv=0, ki=A.key+(A.minor?12:0); L.keyVotes.forEach((v,i)=>{ if(v>kv){kv=v;ki=i;} });
+  return { name:songName, dur:buffer?buffer.duration:0, listens:(W_.fossil?W_.fossil.listens:0)+1, when:Date.now(), key:ki,
+    chroma:Array.from(L.chroma).map(v=>+v.toFixed(2)), debts:L.debtsOpened.slice(), paid:L.debtsPaid, unpaid:W_.debts.filter(d=>!d.paid).length,
+    silences:W_.silences.map(s=>[+s.t.toFixed(2),+s.d.toFixed(2)]), acts:L.acts.slice(), onsets:L.onsets, paths:L.paths,
+    lives:W_.lives.map(l=>({drift:clamp(l.drift*0.8 + (l.x-(l.i+1)/6)*0.5,-0.08,0.08), home:lerp(l.home, clamp((0.8-l.y)/0.5,0.2,0.8), 0.3)})) };
+}
+function finishListening(){
+  if(!W_.listen || !buffer) return;
+  const old = W_.fossil, f = snapshot();
+  try{ localStorage.setItem(fossilKey(), JSON.stringify(f)); }catch(e){}
+  showLedger(f, old);
+}
+function showLedger(f, old){
+  const L = W_.listen; if(!L) return;
+  const order = W_.lives.slice().sort((a,b)=>b.energySum-a.energySum);
+  const keyName = NOTE[f.key%12]+(f.key>=12?' minor':' major');
+  const pairs=[]; let bi=0; for(let i=0;i<5;i++) for(let j=i+1;j<5;j++,bi++) pairs.push([L.bridgeTime[bi], W_.lives[i].name, W_.lives[j].name]);
+  pairs.sort((a,b)=>b[0]-a[0]);
+  const silT = W_.silences.reduce((s,x)=>s+x.d,0);
+  const top = f.chroma.map((v,i)=>[v,i]).sort((a,b)=>b[0]-a[0]).slice(0,3).map(x=>NOTE[x[1]]).join(', ');
+  let prose = '<p><i>'+escapeHtml(f.name)+'</i> lasted '+fmt(f.dur)+' and made its home in <b>'+keyName+'</b>. Its ground was laid down by '+L.onsets+' acts. '+
+    'The life that carried the most was <b>'+order[0].name+'</b>, who '+order[0].role+'; the quietest was '+order[4].name+'. '+
+    (pairs[0][0]>1 ? 'The longest bridge stood between '+pairs[0][1]+' and '+pairs[0][2]+', lit for '+pairs[0][0].toFixed(1)+' s. ' : 'The lives mostly kept to themselves. ')+
+    (f.debts.length ? 'The world borrowed away from home '+f.debts.length+' time'+(f.debts.length>1?'s':'')+'. Its deepest debt came at '+fmt(L.maxTensionT)+'. '+f.paid+' '+(f.paid===1?'was':'were')+' paid back'+
+        (f.unpaid ? ', and <b>'+f.unpaid+'</b> '+(f.unpaid===1?'is':'are')+' still owed, carried past the final note.' : ', so nothing was left owing.')
+      : 'It never left home far enough to owe anything.')+' '+
+    (W_.silences.length ? 'It held still '+W_.silences.length+' time'+(W_.silences.length>1?'s':'')+' for '+silT.toFixed(1)+' s in all. Everyone stayed in the room.' : 'It never fell fully silent.')+
+    ' Its most-sounded pitches were '+top+'.</p>';
+  if(old){
+    const dDebts = f.debts.length - (old.debts||[]).length, dSil = f.silences.length - (old.silences||[]).length;
+    prose += '<p><i>Against the fossil.</i> This was listening '+f.listens+'. Last time, '+NOTE[old.key%12]+' was home'+(old.key===f.key?' too; the ground has not moved.':'; now it is '+NOTE[f.key%12]+'.')+
+      ' '+(dDebts===0?'The debts fell in the same number.':dDebts>0?dDebts+' more debt'+(dDebts>1?'s were':' was')+' noticed this time.':(-dDebts)+' fewer debt'+(dDebts<-1?'s were':' was')+' noticed this time.')+
+      ' '+(dSil===0?'':dSil>0?'You heard more silences. ':'Fewer silences registered. ')+'Recognition held at '+Math.round(W_.recog*100)+'%.'+
+      ' The lives have moved their homes a little toward where you saw them go.</p>';
+  } else prose += '<p><i>This is the first fossil.</i> The next time you play this song, the lives will start from where they were tonight.</p>';
+  const key = W_.log.filter(e=>e.verb==='borrows'||e.verb==='returns home'||e.verb==='holds still');
+  const rest = W_.log.filter(e=>!key.includes(e)); const stride = Math.max(1,Math.floor(rest.length/50));
+  const rows = key.concat(rest.filter((e,i)=>i%stride===0)).sort((a,b)=>a.t-b.t).slice(0,90)
+    .map(e=>'<tr><td>'+fmt(e.t)+'</td><td>'+e.who+'</td><td>'+e.verb+'</td><td>'+(e.force*100|0)+'</td><td>'+e.consequence+'</td></tr>').join('');
+  const census = W_.lives.map((l,i)=>'<tr><td>'+l.name+'</td><td>'+l.role+'</td><td>'+L.acts[i]+' acts</td><td>'+l.energySum.toFixed(1)+' presence</td></tr>').join('');
+  $('ledger').innerHTML = '<span class="close" id="lclose">close ✕</span><h2>Liner Note</h2><div style="color:#776;font-size:12px">evidence ledger · '+new Date().toLocaleString()+'</div>'+
+    prose + '<h3>Census of lives</h3><table>'+census+'</table><h3>Evidence (time · agent · action · force · consequence)</h3><table>'+(rows||'<tr><td>no acts recorded</td></tr>')+'</table>';
+  $('lclose').onclick = () => $('ledger').style.display='none';
+  $('ledger').style.display='block';
+}
+
+// -------------------- INPUT --------------------
+$('bPlay').onclick = () => playing?pause():play();
+$('bDemo').onclick = () => makeDemo();
+$('bOpen').onclick = () => $('file').click();
+$('file').onchange = e => { if(e.target.files[0]) loadFile(e.target.files[0]); e.target.value=''; };
+let dragDepth = 0;
+addEventListener('dragenter', e=>{ e.preventDefault(); dragDepth++; $('drop').style.display='flex'; });
+addEventListener('dragover', e=>{ e.preventDefault(); });
+addEventListener('dragleave', e=>{ dragDepth--; if(dragDepth<=0){ dragDepth=0; $('drop').style.display='none'; } });
+addEventListener('drop', e=>{ e.preventDefault(); dragDepth=0; $('drop').style.display='none'; const f=e.dataTransfer.files[0]; if(f) loadFile(f); });
+cv.addEventListener('click', e=>{ if(buffer && e.clientY>H-80 && e.clientY<H-44) seek((e.clientX-20)/(W-40)*buffer.duration); });
+addEventListener('keydown', e=>{
+  if(e.target.tagName==='INPUT' || e.ctrlKey || e.metaKey) return;
+  const k = e.key;
+  if(k===' '){ e.preventDefault(); playing?pause():play(); }
+  else if(k==='ArrowRight'){ e.preventDefault(); seek(now()+5); }
+  else if(k==='ArrowLeft'){ e.preventDefault(); seek(now()-5); }
+  else if(e.shiftKey && /^Digit[1-7]$/.test(e.code)) toggleLens(+e.code.slice(5)-1, true);
+  else if(/^[1-7]$/.test(k)) toggleLens(+k-1, false);
+  else if(k==='a'||k==='A'){ LENSES.forEach(L=>{ L.on=true; L.el.classList.add('on'); }); }
+  else if(k==='d'||k==='D') makeDemo();
+  else if(k==='o'||k==='O') $('file').click();
+  else if(k==='l'||k==='L'){ const el=$('ledger'); if(el.style.display==='block') el.style.display='none'; else if(W_.listen && buffer) showLedger(snapshot(), W_.fossil); }
+  else if(k==='f'||k==='F'){ if(buffer){ try{localStorage.removeItem(fossilKey());}catch(err){} W_.fossil=null; toast('the fossil is forgotten'); } }
+  else if(k==='h'||k==='H'){ const h=$('help'); h.style.display = h.style.display==='block'?'none':'block'; }
+  else if(k==='Escape'){ $('ledger').style.display='none'; $('help').style.display='none'; }
+});
+</script>
+</body>
+</html>
