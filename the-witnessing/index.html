@@ -95,13 +95,14 @@ const LMAP = {}; LENSES.forEach(L=>LMAP[L.k]=L);
 const lens = k => LMAP[k].a;
 
 // -------------------- AUDIO --------------------
-let ac = null, analyser = null, gainNode = null, src = null;
+let ac = null, analyser = null, noteAnalyser = null, gainNode = null, src = null;
 let buffer = null, songName = '', playing = false, startedAt = 0, offset = 0;
 function ensureAC(){
   if(ac) return;
   ac = new (window.AudioContext||window.webkitAudioContext)();
   analyser = ac.createAnalyser(); analyser.fftSize = 4096; analyser.smoothingTimeConstant = 0.0;
-  gainNode = ac.createGain(); gainNode.connect(analyser); analyser.connect(ac.destination);
+  noteAnalyser = ac.createAnalyser(); noteAnalyser.fftSize = 16384; noteAnalyser.smoothingTimeConstant = 0.0;
+  gainNode = ac.createGain(); gainNode.connect(noteAnalyser); gainNode.connect(analyser); analyser.connect(ac.destination);
   initAnalysis();
 }
 const now = () => playing ? (ac.currentTime - startedAt) : offset;
@@ -115,7 +116,7 @@ function play(){
   $('intro').style.opacity = 0;
 }
 function pause(){ if(!playing) return; offset = now(); playing = false; const s=src; src=null; try{s.stop()}catch(e){} updBtn(); }
-function seek(t){ if(!buffer) return; const was = playing; if(was) pause(); offset = clamp(t,0,buffer.duration-0.01); W_.ground.length=0; if(was) play(); }
+function seek(t){ if(!buffer) return; const was = playing; if(was) pause(); offset = clamp(t,0,buffer.duration-0.01); W_.ground.length=0; W_.curSilence=null; resetClocks(); if(was) play(); }
 function updBtn(){ $('bPlay').textContent = playing ? 'Pause' : 'Play'; }
 function loadBuffer(buf, name){
   if(playing) pause(); buffer = buf; songName = name; offset = 0; $('title').textContent = name;
@@ -191,15 +192,26 @@ async function makeDemo(){
 }
 
 // -------------------- ANALYSIS --------------------
-let F = null, prevMag = null, mag = null, binHz = 0;
+let F = null, NF = null, prevMag = null, mag = null, binHz = 0;
 const BANDS = [[25,140],[140,450],[450,2200],[2200,9000]];
 const A = { rms:0, bands:[0,0,0,0], flux:0, onset:false, bandOn:[0,0,0,0], centroid:0, chroma:new Float32Array(12), pitch:0, pitchHz:0,
   key:0, minor:false, tension:0, consonance:0.5, silent:false, silentFor:0 };
 const stat = { fluxM:0, fluxV:1, bfM:[0,0,0,0], bfV:[1,1,1,1], bandMax:[1e-6,1e-6,1e-6,1e-6], rmsMax:1e-6, keyChroma:new Float32Array(12), lastOn:0, lastBandOn:[0,0,0,0] };
-function initAnalysis(){ F = new Float32Array(analyser.frequencyBinCount); mag = new Float32Array(F.length); prevMag = new Float32Array(F.length); binHz = ac.sampleRate/analyser.fftSize; }
+function initAnalysis(){ NF = new Float32Array(noteAnalyser.frequencyBinCount); F = new Float32Array(analyser.frequencyBinCount); mag = new Float32Array(F.length); prevMag = new Float32Array(F.length); binHz = ac.sampleRate/analyser.fftSize; }
 const KMAJ=[6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88], KMIN=[6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17];
 function corr(prof, ch, rot){ let mx=0,my=0; for(let i=0;i<12;i++){mx+=prof[i];my+=ch[(i+rot)%12];} mx/=12;my/=12; let s=0,sx=0,sy=0; for(let i=0;i<12;i++){const a=prof[i]-mx,b=ch[(i+rot)%12]-my; s+=a*b;sx+=a*a;sy+=b*b;} return s/Math.sqrt(sx*sy+1e-12); }
 const CONS = [1,0.1,0.35,0.7,0.75,0.85,0.05];                    // interval class 0..6 → consonance
+// Which notes are sounding. Each spectral peak is measured between bins, using a longer window than
+// the beat analysis: at 4096 samples a low C sits between two bins that read as B♭ and C♯.
+function readChroma(ch){
+  noteAnalyser.getFloatFrequencyData(NF);
+  const w = ac.sampleRate/noteAnalyser.fftSize, end = Math.min(NF.length-1, Math.ceil(4200/w));
+  for(let i=Math.max(1,Math.floor(55/w)); i<end; i++){
+    const a=NF[i-1], b=NF[i], c=NF[i+1]; if(!(b>-140 && b>=a && b>c)) continue;
+    const d=a-2*b+c, off=d<0 && isFinite(d) ? clamp(0.5*(a-c)/d,-0.5,0.5) : 0;
+    const p=12*Math.log2((i+off)*w/440)+69; ch[((Math.round(p)%12)+12)%12] += Math.pow(10,b/20);
+  }
+}
 function analyse(dt){
   analyser.getFloatFrequencyData(F);
   const tmp = prevMag; prevMag = mag; mag = tmp;
@@ -210,8 +222,9 @@ function analyse(dt){
     const d = m - prevMag[i]; if(d>0) flux += d;
     cNum += hz*m; cDen += m;
     for(let k=0;k<4;k++) if(hz>=BANDS[k][0] && hz<BANDS[k][1]){ bands[k]+=m*m; if(d>0) bfl[k]+=d; }
-    if(hz>55 && hz<4200){ const p = 12*Math.log2(hz/440)+69; ch[((Math.round(p)%12)+12)%12] += m; if(hz<1800 && m>peak){peak=m;peakBin=i;} }
+    if(hz>55 && hz<1800 && m>peak){peak=m;peakBin=i;}
   }
+  readChroma(ch);
   A.rms = Math.sqrt(total/F.length);
   stat.rmsMax = Math.max(stat.rmsMax*0.9995, A.rms);
   for(let k=0;k<4;k++){ const e=Math.sqrt(bands[k]); stat.bandMax[k]=Math.max(stat.bandMax[k]*0.999, e); A.bands[k]=lerp(A.bands[k], e/stat.bandMax[k], 0.45); }
@@ -230,7 +243,8 @@ function analyse(dt){
   }
   const quiet = A.rms < Math.max(2e-5, stat.rmsMax*0.04);
   A.silentFor = quiet ? A.silentFor+dt : 0; A.silent = A.silentFor > 0.35;
-  if(!quiet){ for(let i=0;i<12;i++) stat.keyChroma[i] = stat.keyChroma[i]*0.997 + A.chroma[i]*0.18*dt; }
+  const keep = Math.pow(0.997, dt*60);
+  if(!quiet){ for(let i=0;i<12;i++) stat.keyChroma[i] = stat.keyChroma[i]*keep + A.chroma[i]*0.18*dt; }
   let best=-2; for(let r=0;r<12;r++){ const a=corr(KMAJ,stat.keyChroma,r), b=corr(KMIN,stat.keyChroma,r); if(a>best){best=a;A.key=r;A.minor=false;} if(b>best){best=b;A.minor=true;A.key=r;} }
   const home = corr(A.minor?KMIN:KMAJ, A.chroma, A.key);
   const o = Array.from(A.chroma).map((v,i)=>[v,i]).sort((x,y)=>y[0]-x[0]);
@@ -264,6 +278,7 @@ function beginListening(){
   // a remembered song starts with its home already half-known
   if(fossil && fossil.chroma){ const m=Math.max(...fossil.chroma)||1; for(let i=0;i<12;i++) stat.keyChroma[i]=fossil.chroma[i]/m*0.5; }
   W_.listen = { acts:[0,0,0,0,0], paths:LIFE_DEF.map(()=>new Array(160).fill(null)), chroma:new Float32Array(12), debtsOpened:[], debtsPaid:0, onsets:0, maxTension:0, maxTensionT:0, bridgeTime:new Float32Array(10), keyVotes:new Float32Array(24) };
+  resetClocks();
   $('ledger').style.display='none';
   $('state').textContent = fossil ? ('you have witnessed this '+fossil.listens+' time'+(fossil.listens>1?'s':'')+' before · the lives remember') : 'a first listening · nothing yet remembered';
   if(fossil) toast('fossil found · listening '+(fossil.listens+1));
@@ -281,6 +296,8 @@ function act(life, t, force){
   if(W_.log.length>3000) W_.log.shift();
 }
 let lastDebtT = -9, tensionHigh = 0, tensionLow = 0;
+// The minimum gaps between onsets, acts and debts are in song time, so they start over whenever song time jumps.
+function resetClocks(){ stat.lastOn = -9; stat.lastBandOn.fill(-9); lastDebtT = -9; tensionHigh = tensionLow = 0; W_.lives.forEach(l=>l.lastActT=-9); }
 function step(dt){
   const t = now(), L = W_.listen;
   W_.lives.forEach(life=>{
@@ -335,7 +352,17 @@ function step(dt){
     if(n) W_.recog = lerp(W_.recog, clamp(1-err/n*6,0,1), 0.02); }
 }
 
+// Events age whether or not their lens is on, so a lens changes only what you see.
+function ageEvents(dt){
+  if(playing){ W_.ground.forEach(s=>s.age+=dt); W_.marks.forEach(m=>m.age+=dt); }
+  W_.ground = W_.ground.filter(s=>W-40-s.age*GROUND_SPEED>=-10);
+  W_.marks = W_.marks.filter(m=>m.age<25);
+  W_.ripples.forEach(r=>{ r.r+=dt*260; r.a*=Math.pow(0.15,dt); }); W_.ripples = W_.ripples.filter(r=>r.a>0.02);
+  W_.debts.forEach(d=>{ if(d.paid) d.paidAge+=dt; }); W_.debts = W_.debts.filter(d=>!d.paid || d.paidAge<=2.5);
+}
+
 // -------------------- RENDER --------------------
+const GROUND_SPEED = 60;                                          // px per second
 let lastFrame = performance.now();
 function hsl(h,s,l,a){ return 'hsla('+h+','+s+'%,'+l+'%,'+(a===undefined?1:a)+')'; }
 function render(){
@@ -343,6 +370,7 @@ function render(){
   LENSES.forEach(L=>{ L.a = lerp(L.a, L.on?1:0, 1-Math.pow(0.02,dt)); });
   if(ac && analyser && playing) analyse(dt); else { A.onset=false; A.bandOn=[0,0,0,0]; A.bands=A.bands.map(v=>v*0.95); A.tension*=0.995; A.silentFor=0; A.silent=false; }
   if(W_.listen) step(dt);
+  ageEvents(dt);
   const t = buffer ? now() : tnow/1000;
 
   // ---- SKY: centroid sets temperature, rms sets light, tension bruises it violet
@@ -358,14 +386,12 @@ function render(){
   const horizon = H*(0.74 - ga*0.06*clamp((A.pitch-48)/36,0,1));
   // ---- LAYER 1: GROUND made of beats; harmony as the far mountain range
   if(ga>0.01){
-    const speed = 60;
-    for(let i=W_.ground.length-1;i>=0;i--){ const s=W_.ground[i]; if(playing) s.age+=dt; const x = W - 40 - s.age*speed; if(x<-10){W_.ground.splice(i,1);continue;}
+    for(let i=W_.ground.length-1;i>=0;i--){ const s=W_.ground[i]; const x = W - 40 - s.age*GROUND_SPEED;
       const hh = s.h*40*(1+2*Math.exp(-s.age*4)); const hue = lerp(28,200,clamp(Math.log2((s.hue||200)/200)/5,0,1))|0;
       g.fillStyle = hsl(hue, 40, 20+30*Math.exp(-s.age*2), 0.5*ga); g.fillRect(x, horizon-hh, 2, hh);
       g.fillStyle = hsl(hue,30,10,0.35*ga); g.fillRect(x, horizon, 2, (H-horizon)*s.h*0.4); }
     g.strokeStyle = hsl(skyH|0,30,35,0.5*ga); g.lineWidth = 1; g.beginPath(); g.moveTo(0,horizon); g.lineTo(W,horizon); g.stroke();
-    W_.ripples.forEach(r=>{ r.r+=dt*260; r.a*=Math.pow(0.15,dt); g.strokeStyle=hsl(skyH|0,40,60,r.a*0.25*ga); g.beginPath(); g.ellipse(W/2,horizon,r.r,r.r*0.12,0,0,Math.PI*2); g.stroke(); });
-    W_.ripples = W_.ripples.filter(r=>r.a>0.02);
+    W_.ripples.forEach(r=>{ g.strokeStyle=hsl(skyH|0,40,60,r.a*0.25*ga); g.beginPath(); g.ellipse(W/2,horizon,r.r,r.r*0.12,0,0,Math.PI*2); g.stroke(); });
     g.beginPath(); g.moveTo(0,horizon);
     for(let i=0;i<=24;i++){ const c=A.chroma[i%12]; g.lineTo(i/24*W, horizon - 12 - c*70*ga); }
     g.lineTo(W,horizon); g.closePath(); g.fillStyle = hsl(skyH|0, 25, 8, 0.6*ga); g.fill();
@@ -395,14 +421,12 @@ function render(){
     g.fillStyle=sg; g.beginPath(); g.arc(homeX,homeY,sr*4,0,Math.PI*2); g.fill();
     g.font='12px Georgia'; g.textAlign='center'; g.fillStyle=hsl(kh,30,70,0.6*da); g.fillText('home · '+NOTE[A.key]+(A.minor?' minor':' major'),homeX,homeY-18);
     W_.debts.forEach(d=>{
-      if(d.paid){ d.paidAge+=dt; if(d.paidAge>2.5) return; }
       const lx = PX(d.debtor), ly = PY(d.debtor); const k = d.paid ? 1-d.paidAge/2.5 : 1;
       const slack = d.paid ? 60*d.paidAge : 40*(1-A.tension) + 4*Math.sin(t*3+d.sway);
       g.strokeStyle = d.paid ? hsl(45,80,70,k*0.9*da) : hsl(285,60,55+20*A.tension,0.75*da); g.lineWidth = d.paid?2:1+2*d.amount;
       g.beginPath(); g.moveTo(lx,ly); g.quadraticCurveTo((lx+homeX)/2 + slack, (ly+homeY)/2 + slack, homeX, homeY); g.stroke();
       if(d.paid){ g.fillStyle=hsl(45,80,75,k*da); g.font='italic 12px Georgia'; g.fillText('paid', (lx+homeX)/2, (ly+homeY)/2 - 20*d.paidAge); }
     });
-    W_.debts = W_.debts.filter(d=>!d.paid || d.paidAge<=2.5);
     g.fillStyle = hsl(285,40,40,0.3*da); g.fillRect(W/2-80, homeY+14, 160, 2);
     g.fillStyle = hsl(lerp(45,285,A.tension)|0,60,60,0.8*da); g.fillRect(W/2-80, homeY+14, 160*A.tension, 2);
   }
@@ -424,9 +448,8 @@ function render(){
   // ---- LAYER 3: EVIDENCE: spoor below the horizon, act labels, running log
   const ea = lens('evidence');
   if(ea>0.01){
-    W_.marks.forEach(m=>{ if(playing) m.age+=dt; const life=W_.lives[m.life]; if(!life) return; const x = m.x*W - m.age*24, y = horizon + 10 + m.life*9 + m.age*2;
+    W_.marks.forEach(m=>{ const life=W_.lives[m.life]; if(!life) return; const x = m.x*W - m.age*24, y = horizon + 10 + m.life*9 + m.age*2;
       if(x<0) return; g.fillStyle = hsl(life.hue,50,60,Math.max(0,0.7-m.age*0.03)*ea); g.fillRect(x,y,1.5+m.force*3,1.5); });
-    W_.marks = W_.marks.filter(m=>m.age<25);
     g.font='italic 12px Georgia'; g.textAlign='center';
     W_.lives.forEach(l=>{ const age = t-l.lastActT; if(age<0||age>1.4) return; g.fillStyle = hsl(l.hue,40,75,(1-age/1.4)*ea); g.fillText(l.name.replace('the ','')+' '+l.lastAct, PX(l), PY(l)-38-age*20); });
     g.textAlign='left'; g.font='11px Consolas,monospace';
